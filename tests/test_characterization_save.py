@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+import zipfile
 from collections import OrderedDict
+from contextlib import ExitStack
+from io import BytesIO
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest import mock
@@ -349,26 +352,80 @@ class SaveDestinationCharacterizationTests(unittest.TestCase):
                 archive.parent,
             )
 
-    def test_nested_zip_batch_root_currently_resolves_to_working_directory(
-        self,
-    ) -> None:
-        """Record the current nested-batch destination issue without fixing it."""
-        with temporary_directory(prefix="gazou-kiritori-nested-batch-") as root:
-            subject = _bind_save_methods(
-                SimpleNamespace(save_folder="", save_dest_mode="same")
-            )
-            nested_uri = application.make_zip_uri(
-                "memzip:save-batch-current-behavior",
-                "deep/photo.png",
-            )
-            previous_cwd = Path.cwd()
-            try:
-                os.chdir(root)
-                save_root = subject._resolve_batch_save_root(nested_uri)
-                self.assertEqual(save_root, Path("."))
-                self.assertEqual(save_root.resolve(), root.resolve())
-            finally:
-                os.chdir(previous_cwd)
+    def test_missing_nested_registration_does_not_fall_back_to_working_directory(self) -> None:
+        """The previous implementation returned the process working directory."""
+        subject = _bind_save_methods(SimpleNamespace(save_folder="", save_dest_mode="same"))
+        nested_uri = application.make_zip_uri("memzip:missing-batch-test", "deep/photo.png")
+        with self.assertRaises(FileNotFoundError):
+            subject._resolve_batch_save_root(nested_uri)
+        with temporary_directory() as root:
+            subject.save_folder = str(root / "explicit")
+            subject.save_dest_mode = "custom"
+            self.assertEqual(subject._resolve_batch_save_root(nested_uri), root / "explicit")
+
+    def test_cyclic_nested_registration_is_rejected(self) -> None:
+        subject = _bind_save_methods(SimpleNamespace(save_folder="", save_dest_mode="same"))
+        key = "memzip:cyclic-batch-test"
+        uri = application.make_zip_uri(key, "photo.png")
+        with mock.patch.dict(application._MEM_ZIP_META, {key: {"outer": key}}):
+            with self.assertRaises(FileNotFoundError):
+                subject._resolve_batch_save_root(uri)
+
+    def test_real_batch_outputs_from_two_nested_levels_have_the_right_destination(self) -> None:
+        def archive_bytes(name, data):
+            with BytesIO() as mem:
+                with zipfile.ZipFile(mem, "w") as archive:
+                    archive.writestr(name, data)
+                return mem.getvalue()
+
+        with temporary_directory() as root, _pattern_image((6, 4)) as pattern, ExitStack() as cleanup:
+            from PyQt6 import QtWidgets
+
+            container = root / "日本語"
+            container.mkdir()
+            archive_path = container / "外側.zip"
+            with BytesIO() as buffer:
+                pattern.save(buffer, format="PNG")
+                inner_bytes = archive_bytes("見本.png", buffer.getvalue())
+            archive_path.write_bytes(archive_bytes("middle.zip", archive_bytes("inner.zip", inner_bytes)))
+            registry = application.MemZipRegistry()
+            readers = application.ArchiveReaderCache()
+            cleanup.callback(readers.clear)
+            cleanup.callback(application._zip_index_lower.cache_clear)
+            progress = mock.Mock()
+            progress.wasCanceled.return_value = False
+            with (
+                mock.patch.object(application, "_ARCHIVE_READER_CACHE", readers),
+                mock.patch.object(application, "_MEM_ZIP_REGISTRY", registry),
+                mock.patch.object(application, "_MEM_ZIP_META", registry.metadata_by_id),
+                mock.patch.object(application, "_MEM_ZIP_BYTES", registry.bytes_by_id),
+                mock.patch.object(application, "_MEM_ZIP_COUNTER", 0),
+                mock.patch.object(QtWidgets, "QProgressDialog", return_value=progress),
+                mock.patch.object(QtWidgets.QApplication, "processEvents"),
+                mock.patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.StandardButton.Yes),
+                mock.patch.object(QtWidgets.QMessageBox, "information") as result,
+            ):
+                middle = application.vfs_listdir(str(archive_path))[0]["uri"]
+                inner = application.vfs_listdir(middle)[0]["uri"]
+                image_uri = application.vfs_listdir(inner)[0]["uri"]
+                for mode, overwrite, target in (
+                    ("same", False, container / "見本_cropped.png"),
+                    ("same", True, container / "見本.png"),
+                    ("custom", False, root / "custom" / "見本_cropped.png"),
+                    ("custom", True, root / "custom" / "見本.png"),
+                ):
+                    with self.subTest(mode=mode, overwrite=overwrite):
+                        subject = _save_subject(pattern, image_uri, None, (1, 1, 3, 2), overwrite=overwrite)
+                        subject.image_list = [image_uri]
+                        subject.save_dest_mode = mode
+                        if mode == "custom":
+                            subject.save_folder = str(target.parent)
+                        self.assertEqual(subject._get_image_source_dir(image_uri), str(container))
+                        application.CropperApp.on_batch_crop_clicked(subject)
+                        with pattern.crop((1, 1, 4, 3)) as expected:
+                            _assert_same_pixels(self, target, expected, expected_format="PNG")
+                        self.assertIn("成功: 1 件", result.call_args.args[2])
+                self.assertEqual(sorted(path.name for path in root.iterdir()), ["custom", "日本語"])
 
     def test_single_save_defaults_to_physical_zip_and_outer_zip_directories(
         self,

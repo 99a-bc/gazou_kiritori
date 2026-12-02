@@ -14034,7 +14034,10 @@ class CropperApp(QtWidgets.QMainWindow):
         # zip:// の場合は zip 本体のフォルダを使う
         if is_zip_uri(src_path):
             zp, _inner = parse_zip_uri(src_path)
-            return Path(os.path.dirname(zp) or ".").expanduser()
+            source_dir = self._get_image_source_dir(src_path)
+            if zp.startswith("memzip:") and (not source_dir or not os.path.isabs(source_dir)):
+                raise FileNotFoundError("ネストアーカイブの元フォルダを特定できません。")
+            return Path(source_dir or ".").expanduser()
 
         # 通常ファイル
         return Path(os.path.dirname(src_path) or ".").expanduser()
@@ -15505,16 +15508,17 @@ class CropperApp(QtWidgets.QMainWindow):
                 # --- memzip（zip内zip）なら、外側の物理zipまで辿る ---
                 if isinstance(zip_path, str) and zip_path.startswith("memzip:"):
                     outer = zip_path
+                    seen = set()
                     # memzip → その outer → さらに memzip なら再帰的に辿る
                     while isinstance(outer, str) and outer.startswith("memzip:"):
+                        if outer in seen:
+                            return ""
+                        seen.add(outer)
                         meta = _MEM_ZIP_META.get(outer)
-                        if not meta:
-                            break
+                        if not isinstance(meta, dict):
+                            return ""
                         outer = meta.get("outer") or ""
-                    if outer:
-                        return os.path.dirname(outer)
-                    # うまく辿れなかったら空文字（最終的には _effective_save_folder 側でフォールバック）
-                    return ""
+                    return os.path.dirname(outer) if isinstance(outer, str) else ""
 
                 # 通常の zip://C:/.../foo.zip!/...
                 return os.path.dirname(zip_path)
