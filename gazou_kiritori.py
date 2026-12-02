@@ -31,6 +31,7 @@ from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
 from image_save import load_copy_source, save_encoded_image, save_full_lossy_image
 from app_settings import StartupSettings
+from crop_geometry import CropBox, ViewTransform
 
 # ===== Background removal (optional) =====
 try:
@@ -4142,11 +4143,8 @@ class CropLabel(QtWidgets.QLabel):
         log_debug(f"[coord] image_to_label in=({gx},{gy})")
 
         init_x, init_y, pm_w, pm_h, vr = self._current_geometry()
-        px = float(gx) * (pm_w / float(img_w))
-        py = float(gy) * (pm_h / float(img_h))
-
-        lx = int(round((px - vr.x()) + init_x))
-        ly = int(round((py - vr.y()) + init_y))
+        transform = ViewTransform((img_w, img_h), (pm_w, pm_h), (init_x, init_y), (vr.x(), vr.y()))
+        lx, ly = transform.image_to_label(gx, gy)
         log_debug(
             f"[coord] image_to_label out=({lx},{ly}) "
             f"pm=({pm_w}x{pm_h}) init=({init_x},{init_y}) "
@@ -4455,11 +4453,8 @@ class CropLabel(QtWidgets.QLabel):
         log_debug(f"[coord] label_to_image in=({lx},{ly})")
 
         init_x, init_y, pm_w, pm_h, vr = self._current_geometry()
-        px = float(vr.x() + (float(lx) - init_x))
-        py = float(vr.y() + (float(ly) - init_y))
-
-        gx = int(round(px * (float(img_w) / pm_w)))
-        gy = int(round(py * (float(img_h) / pm_h)))
+        transform = ViewTransform((img_w, img_h), (pm_w, pm_h), (init_x, init_y), (vr.x(), vr.y()))
+        gx, gy = transform.label_to_image(lx, ly)
         log_debug(
             f"[coord] label_to_image out=({gx},{gy}) "
             f"pm=({pm_w}x{pm_h}) init=({init_x},{init_y}) "
@@ -13356,10 +13351,8 @@ class CropperApp(QtWidgets.QMainWindow):
         overlay_h = max(0, int(h))
 
         # 画像境界にクランプ
-        left   = max(0, x)
-        top    = max(0, y)
-        right  = min(img_w, x + w)
-        bottom = min(img_h, y + h)
+        box = CropBox.from_size(x, y, w, h).clipped_to_image(img_w, img_h).as_tuple()
+        left, top, right, bottom = box
 
         if right - left <= 0 or bottom - top <= 0:
             print("[SAVE ERROR] 切り出し範囲が画像外です")
@@ -13371,7 +13364,6 @@ class CropperApp(QtWidgets.QMainWindow):
         saved_path = None  # ★必ず定義しておく（dst_path未定義事故を防ぐ）
 
         try:
-            box = (left, top, right, bottom)
             cropped = self.image.crop(box)
 
             # 保存先ルート（Path で保持）

@@ -20,6 +20,7 @@ except ModuleNotFoundError:
 
 from PIL import Image
 from PyQt6 import QtCore, QtGui, QtWidgets
+from crop_geometry import CropBox
 
 
 
@@ -384,6 +385,35 @@ class CropLabelGeometryCharacterizationTests(_CropLabelTestCase):
         self.label.drag_rect_img = QtCore.QRect(one_pixel)
         exclusive_edge_conversion = self.label._drag_rect_labelcoords()
         self.assertRect(exclusive_edge_conversion, (2, 3, 1, 1))
+
+    def test_pure_transform_matches_legacy_rounding_at_zoom_extremes(self):
+        for zoom in (0.1, 0.75, 1.0, 1.33, 8.0):
+            full_width = max(1, round(17 * zoom))
+            full_height = max(1, round(11 * zoom))
+            for pan_x, pan_y in ((0, 0), (full_width // 3, full_height // 3)):
+                label_left, label_top = 6, 4
+                self._configure_view(
+                    image_size=(23, 13),
+                    base_size=(17, 11),
+                    zoom=zoom,
+                    pixmap_size=(full_width, full_height),
+                    label_size=(full_width + 2 * label_left, full_height + 2 * label_top),
+                    view_rect=(pan_x, pan_y, full_width - pan_x, full_height - pan_y),
+                )
+                for x, y in ((0, 0), (23, 13), (1, 1), (-3, -1), (25.5, 14.5), (2.5, 3.5)):
+                    with self.subTest(zoom=zoom, pan=(pan_x, pan_y), point=(x, y)):
+                        self.assertEqual(self.label.image_to_label_coords(x, y), (
+                            round((float(x) * (full_width / 23.0) - pan_x) + label_left),
+                            round((float(y) * (full_height / 13.0) - pan_y) + label_top),
+                        ))
+                        self.assertEqual(self.label.label_to_image_coords(x, y), (
+                            round(float(pan_x + (x - label_left)) * (23.0 / full_width)),
+                            round(float(pan_y + (y - label_top)) * (13.0 / full_height)),
+                        ))
+
+    def test_half_open_box_preserves_one_pixel_and_clips_to_image_edges(self):
+        self.assertEqual(CropBox.from_size(9, 7, 1, 1).clipped_to_image(10, 8).as_tuple(), (9, 7, 10, 8))
+        self.assertEqual(CropBox.from_size(-1, -2, 13, 11).clipped_to_image(10, 8).as_tuple(), (0, 0, 10, 8))
 
 
 class CropModeStateCharacterizationTests(_CropLabelTestCase):
