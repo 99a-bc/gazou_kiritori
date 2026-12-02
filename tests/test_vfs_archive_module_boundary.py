@@ -10,7 +10,12 @@ import tempfile
 import textwrap
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from io import BytesIO
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +45,98 @@ def _create_zip(directory: Path) -> Path:
 
 
 class VfsArchiveModuleBoundaryTests(unittest.TestCase):
+    def test_concurrent_seven_zip_reads_own_reset_and_extract_together(self):
+        import vfs_archives
+
+        py7zr = vfs_archives.py7zr
+        if py7zr is None:
+            self.skipTest("py7zr is optional")
+        with (
+            tempfile.TemporaryDirectory(prefix="gazou-7z-concurrent-") as directory,
+            ExitStack() as cleanup,
+        ):
+            path = Path(directory) / "sample.7z"
+            with py7zr.SevenZipFile(str(path), "w") as archive:
+                archive.writestr(b"first source", "first.txt")
+                archive.writestr(b"second source", "second.txt")
+
+            reader = vfs_archives.open_physical_archive(str(path))
+            cleanup.callback(reader.close)
+            original = reader._extract_member
+            first_entered = Event()
+            second_attempted = Event()
+            second_entered = Event()
+            release = Event()
+
+            def extract(name):
+                if name == "first.txt":
+                    first_entered.set()
+                    if not release.wait(3):
+                        raise TimeoutError("first extraction was not released")
+                else:
+                    second_entered.set()
+                return original(name)
+
+            def second_read():
+                second_attempted.set()
+                return reader.read("second.txt")
+
+            with patch.object(reader, "_extract_member", side_effect=extract):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(reader.read, "first.txt")
+                    try:
+                        self.assertTrue(first_entered.wait(3))
+                        second = pool.submit(second_read)
+                        self.assertTrue(second_attempted.wait(3))
+                        self.assertFalse(second_entered.wait(0.05))
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result(timeout=3), b"first source")
+                    self.assertEqual(second.result(timeout=3), b"second source")
+
+            with self.assertRaises(FileNotFoundError):
+                reader.read("missing.txt")
+            self.assertEqual(reader.read("first.txt"), b"first source")
+            reader.close()
+            self.assertTrue(reader.closed)
+            with self.assertRaises(ValueError):
+                reader.read("first.txt")
+
+    def test_nested_zip_in_seven_zip_uses_the_same_member_contract(self):
+        import gazou_kiritori as application
+        import vfs_archives
+
+        py7zr = vfs_archives.py7zr
+        if py7zr is None:
+            self.skipTest("py7zr is optional")
+        with tempfile.TemporaryDirectory(prefix="gazou-7z-nested-") as directory:
+            with BytesIO() as payload:
+                with zipfile.ZipFile(payload, "w") as archive:
+                    archive.writestr("nested/payload.bin", b"inside nested ZIP")
+                zip_payload = payload.getvalue()
+            path = Path(directory) / "sample.7z"
+            with py7zr.SevenZipFile(str(path), "w") as archive:
+                archive.writestr(zip_payload, "Child.ZIP")
+            readers = application.ArchiveReaderCache()
+            registry = application.MemZipRegistry()
+            with (
+                patch.object(application, "_ARCHIVE_READER_CACHE", readers),
+                patch.object(application, "_MEM_ZIP_REGISTRY", registry),
+                patch.object(application, "_MEM_ZIP_META", registry.metadata_by_id),
+                patch.object(application, "_MEM_ZIP_BYTES", registry.bytes_by_id),
+                patch.object(application, "_MEM_ZIP_COUNTER", 0),
+            ):
+                try:
+                    child = application.vfs_listdir(str(path))[0]["uri"]
+                    nested = application.vfs_listdir(child)[0]["uri"]
+                    entry = application.vfs_listdir(nested)[0]["uri"]
+                    parent, inner = application.parse_zip_uri(entry)
+                    with application._lease_zip_cached(parent) as zipped:
+                        self.assertEqual(zipped.read(inner), b"inside nested ZIP")
+                finally:
+                    application._zip_index_lower.cache_clear()
+                    readers.clear()
+
     def test_standalone_import_does_not_load_application_dependencies(self) -> None:
         environment = os.environ.copy()
         environment.update(
