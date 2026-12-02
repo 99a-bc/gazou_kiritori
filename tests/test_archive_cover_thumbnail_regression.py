@@ -270,7 +270,9 @@ class ArchiveCoverThumbnailRegressionTests(unittest.TestCase):
         self.assertEqual(outcome.cache_currsize, 8)
         self.assertFalse(outcome.target_reader_closed_during_eviction)
         self.assertTrue(outcome.target_reader_closed_after_release)
-        self.assertGreaterEqual(outcome.target_open_count, 3)
+        # Index resolution must use the already leased reader instead of
+        # reacquiring the archive by path after eviction.
+        self.assertEqual(outcome.target_open_count, 2)
         self.assertEqual(len(outcome.events), 1)
 
     def test_active_overlay_generation_survives_unrelated_lru_eviction(

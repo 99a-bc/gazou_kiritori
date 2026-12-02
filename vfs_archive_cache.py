@@ -131,7 +131,19 @@ class ArchiveReaderCache(Generic[KeyT, ReaderT]):
             self._discard_entry_locked(key, entry, readers_to_close)
 
         self._misses += 1
-        reader = opener(key)
+        for _attempt in range(2):
+            reader = opener(key)
+            try:
+                observed = signature_factory(key)
+            except Exception:
+                readers_to_close.append(reader)
+                raise
+            if observed == signature:
+                break
+            readers_to_close.append(reader)
+            signature = observed
+        else:
+            raise OSError(f"Archive changed while opening: {key}")
         entry = _CacheEntry(signature=signature, reader=reader)
         self._entries[key] = entry
         self._entries.move_to_end(key)
@@ -207,6 +219,17 @@ class ArchiveReaderCache(Generic[KeyT, ReaderT]):
         signature_factory: Callable[[KeyT], object],
     ) -> Iterator[ReaderT]:
         """Yield a reader that cannot be closed by this cache until release."""
+        with self.lease_with_signature(key, opener, signature_factory) as (reader, _signature):
+            yield reader
+
+    @contextmanager
+    def lease_with_signature(
+        self,
+        key: KeyT,
+        opener: Callable[[KeyT], ReaderT],
+        signature_factory: Callable[[KeyT], object],
+    ) -> Iterator[tuple[ReaderT, object]]:
+        """Keep the reader and its observed generation together until release."""
         entry = self._acquire_entry(
             key,
             opener,
@@ -214,7 +237,7 @@ class ArchiveReaderCache(Generic[KeyT, ReaderT]):
             lease=True,
         )
         try:
-            yield entry.reader
+            yield entry.reader, entry.signature
         finally:
             self._release_entry(entry)
 

@@ -122,7 +122,7 @@ def _sig_for(path_or_uri: str):
         zp, inner = parse_zip_uri(path_or_uri)
         with _lease_zip_cached(zp) as zf:
             # ★ まずケース非依存で実在名に解決
-            inner2 = _zip_resolve_inner(zp, inner)
+            inner2 = _zip_resolve_inner(zp, inner, reader=zf)
             try:
                 info = zf.getinfo(inner2)
                 return ("zip", norm_vpath(zp), inner2, info.CRC, info.file_size, info.date_time)
@@ -183,24 +183,23 @@ def _register_mem_zip(parent_zip_path: str, inner_name: str) -> str:
 
     inner_norm = (inner_name or "").replace("\\", "/")
 
-    outer_signature = _archive_cache_signature(parent_zip_path)
-
-    def load_inner_zip() -> tuple[str, bytes]:
-        with _lease_zip_cached(parent_zip_path) as zf:
-            # ケース非依存で実在名に解決
-            inner_real = _zip_resolve_inner(parent_zip_path, inner_norm)
+    with _ARCHIVE_READER_CACHE.lease_with_signature(
+        parent_zip_path, _open_zip_uncached, _archive_cache_signature,
+    ) as (zf, outer_signature):
+        def load_inner_zip() -> tuple[str, bytes]:
+            inner_real = _zip_resolve_inner(parent_zip_path, inner_norm, reader=zf)
             return inner_real, zf.read(inner_real)
 
-    with _MEM_ZIP_COMPAT_LOCK:
-        _MEM_ZIP_REGISTRY.counter = _MEM_ZIP_COUNTER
-        mem_id = _MEM_ZIP_REGISTRY.register(
-            parent_zip_path,
-            inner_norm,
-            outer_signature,
-            load_inner_zip,
-        )
-        _MEM_ZIP_COUNTER = _MEM_ZIP_REGISTRY.counter
-        return mem_id
+        with _MEM_ZIP_COMPAT_LOCK:
+            _MEM_ZIP_REGISTRY.counter = _MEM_ZIP_COUNTER
+            mem_id = _MEM_ZIP_REGISTRY.register(
+                parent_zip_path,
+                inner_norm,
+                outer_signature,
+                load_inner_zip,
+            )
+            _MEM_ZIP_COUNTER = _MEM_ZIP_REGISTRY.counter
+            return mem_id
 
 def _archive_cache_signature(zip_path: str):
     if isinstance(zip_path, str) and zip_path.startswith("memzip:"):
@@ -246,22 +245,21 @@ _open_zip_cached.cache_info = _ARCHIVE_READER_CACHE.cache_info
 
 
 @lru_cache(maxsize=32)
-def _zip_index_lower_cached(
-    zip_path: str,
-    archive_signature,
-) -> dict[str, str]:
-    """
-    zip内のエントリを小文字キーで引ける dict を返す。
-    { lower(name) : name(オリジナルケース) }
-    """
-    with _lease_zip_cached(zip_path) as zf:
-        # getinfoはケース完全一致なので、事前に名寄せテーブルを作る
-        return { name.lower(): name for name in zf.namelist() }
+def _zip_index_lower_cached(reader_ref) -> dict[str, str]:
+    return {name.lower(): name for name in reader_ref().namelist()}
 
 
-def _zip_index_lower(zip_path: str) -> dict[str, str]:
-    archive_signature = _archive_cache_signature(zip_path)
-    return _zip_index_lower_cached(zip_path, archive_signature)
+def _zip_index_lower(zip_path: str, *, reader=None) -> dict[str, str]:
+    if reader is None:
+        with _lease_zip_cached(zip_path) as leased:
+            return _zip_index_lower(zip_path, reader=leased)
+    # The caller holds the lease. The memoized index must not keep its reader alive.
+    try:
+        reader_ref = ref(reader)
+        hash(reader_ref)
+    except TypeError:
+        return {name.lower(): name for name in reader.namelist()}
+    return _zip_index_lower_cached(reader_ref)
 
 
 _zip_index_lower.cache_clear = _zip_index_lower_cached.cache_clear
@@ -356,14 +354,14 @@ def _install_application_cleanup(app) -> None:
     app.aboutToQuit.connect(_cleanup_application_resources)
 
 
-def _zip_resolve_inner(zip_path: str, inner: str) -> str:
+def _zip_resolve_inner(zip_path: str, inner: str, *, reader=None) -> str:
     """
     inner（大小文字が混ざっているかも）を、実在するオリジナルケースに解決。
     見つからなければ inner をそのまま返す（上位で KeyError を拾う）。
     """
     if not inner:
         return inner
-    idx = _zip_index_lower(zip_path)
+    idx = _zip_index_lower(zip_path, reader=reader)
     key = inner.replace("\\", "/").lower()
     return idx.get(key, inner)
 
@@ -525,7 +523,7 @@ def open_image_any(path_or_uri):
         zp, inner = parse_zip_uri(path_or_uri)
         with _lease_zip_cached(zp) as zf:
             # ★ ケース非依存に解決（ヒットすれば正しいオリジナル名が戻る）
-            inner2 = _zip_resolve_inner(zp, inner)
+            inner2 = _zip_resolve_inner(zp, inner, reader=zf)
             try:
                 with zf.open(inner2, "r") as f:   # ストリーミングで読む（中間コピー削減）
                     im = Image.open(f)
@@ -562,7 +560,7 @@ def make_fixed_thumbnail_any(path_or_uri, thumb_size=(80, 120)):
             zp, inner = parse_zip_uri(path_or_uri)
             with _lease_zip_cached(zp) as zf:
                 # ケース非依存に解決（見つかればオリジナル名に）
-                inner2 = _zip_resolve_inner(zp, inner)
+                inner2 = _zip_resolve_inner(zp, inner, reader=zf)
                 try:
                     f = zf.open(inner2, "r")
                 except KeyError:
@@ -5079,7 +5077,7 @@ class _DirOverlayTask(QtCore.QRunnable):
                 zp, inner = parse_zip_uri(pick)
                 with _lease_zip_cached(zp) as zf:
                     # ケース非依存名を解決
-                    inner2 = _zip_resolve_inner(zp, inner)
+                    inner2 = _zip_resolve_inner(zp, inner, reader=zf)
                     try:
                         f = zf.open(inner2, "r")
                     except KeyError:
