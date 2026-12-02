@@ -37,6 +37,7 @@ SAVE_METHODS = (
     "_effective_save_folder",
     "_resolve_batch_save_root",
     "_build_batch_output_path",
+    "_reopen_saved_image",
     "save_cropped",
 )
 
@@ -1003,6 +1004,50 @@ class SaveFormatAndMetadataCharacterizationTests(unittest.TestCase):
 
 
 class SaveCollisionAndFailureCharacterizationTests(unittest.TestCase):
+    def test_same_folder_reopen_failure_keeps_successful_file_result(self) -> None:
+        for raises in (False, True):
+            with (
+                self.subTest(raises=raises),
+                temporary_directory(prefix="gazou-kiritori-reopen-") as root,
+                _pattern_image((7, 5)) as image,
+            ):
+                source = root / "photo.png"
+                image.save(source)
+                subject = _save_subject(image, source, None, (2, 1, 3, 2), overwrite=True)
+                subject.open_image_from_path = mock.Mock(
+                    return_value=False,
+                    side_effect=OSError("decode failed") if raises else None,
+                )
+                with mock.patch.object(application, "log_debug") as log:
+                    self.assertEqual(subject.save_cropped(None), (True, str(source)))
+                subject.open_image_from_path.assert_called_once_with(str(source))
+                self.assertIsNone(subject._preserve_ui_on_next_load)
+                self.assertEqual(subject._suppress_save_dialog_paths, set())
+                diagnostic = (
+                    "[save] file written; reopen failed:" if raises
+                    else "[save] file written; expected image was not reopened:"
+                )
+                self.assertTrue(any(call.args[0] == diagnostic for call in log.call_args_list))
+                with image.crop((2, 1, 5, 3)) as expected:
+                    _assert_same_pixels(self, source, expected, expected_format="PNG")
+
+    def test_reopen_accepts_confirmation_from_the_load_route(self) -> None:
+        with temporary_directory(prefix="gazou-kiritori-reopen-ok-") as root:
+            subject = _bind_save_methods(SimpleNamespace())
+            source = str(root / "photo.png")
+            state = {"post_save_preview_rect_img": (0, 0, 3, 2)}
+
+            def reopen(path):
+                self.assertEqual(path, source)
+                self.assertIs(subject._preserve_ui_on_next_load, state)
+                self.assertIn(os.path.normcase(source), subject._suppress_save_dialog_paths)
+                return True
+
+            subject.open_image_from_path = reopen
+            self.assertTrue(subject._reopen_saved_image(source, state))
+            self.assertIsNone(subject._preserve_ui_on_next_load)
+            self.assertEqual(subject._suppress_save_dialog_paths, set())
+
     def test_overwrite_mode_replaces_existing_output_inside_temporary_directory(
         self,
     ) -> None:

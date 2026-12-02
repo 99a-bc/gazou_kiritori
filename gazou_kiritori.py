@@ -8245,9 +8245,9 @@ class CropperApp(QtWidgets.QMainWindow):
         event.ignore()
 
 
-    def open_image_from_path(self, file_path, *, focus_in_browser: bool = False):
+    def open_image_from_path(self, file_path, *, focus_in_browser: bool = False) -> bool:
         if not file_path:
-            return
+            return False
 
         # --- VFSセーフな正規化（ここが肝） ---
         file_path = norm_vpath(file_path)       # ← zip:// を壊さない正規化
@@ -8574,7 +8574,7 @@ class CropperApp(QtWidgets.QMainWindow):
                     except Exception:
                         pass
 
-                self.load_image_by_index(self.current_index)
+                loaded_path = self.load_image_by_index(self.current_index)
             finally:
                 self._suspend_chain_clear -= 1
 
@@ -8630,7 +8630,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 pass
 
             log_debug("[open] done (light path)")
-            return
+            return bool(loaded_path and norm_vpath(loaded_path) == file_path)
 
         # ===== ここから“モデル作り直し”ルート =====
         log_debug("[open] heavy path: rebuild model")
@@ -8783,7 +8783,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 pass
 
         # 5) 画像を読み込む
-        self.load_image_by_index(self.current_index)
+        loaded_path = self.load_image_by_index(self.current_index)
 
         # --- サムネ選択同期（パス一致で安全に）---
         try:
@@ -8908,6 +8908,7 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception:
             pass
         log_debug("[open] done (heavy path)")
+        return bool(loaded_path and norm_vpath(loaded_path) == file_path)
     
     def _prefetch_neighbors(self):
         """現在の画像の前後を image_list から素直に先読みして LRU に入れる。"""
@@ -9577,7 +9578,7 @@ class CropperApp(QtWidgets.QMainWindow):
             return
         super().keyPressEvent(event)
 
-    def load_image_by_index(self, idx, *, _chain_all_ok: bool = False):
+    def load_image_by_index(self, idx, *, _chain_all_ok: bool = False) -> str | None:
         """
         idx 番目の画像を読み込んで表示する。
         「全てOK」を押した場合は、その時点で image_list に含まれている
@@ -9887,6 +9888,7 @@ class CropperApp(QtWidgets.QMainWindow):
         else:
             text = "保存先: "
         self.set_save_text(text)
+        return file_path
 
     def _count_images_on_disk(self, folder: str) -> int:
         """フォルダ直下の画像ファイル数を数える（拡張子は既存の集合を尊重）。"""
@@ -13298,6 +13300,27 @@ class CropperApp(QtWidgets.QMainWindow):
         # its identity separate from the source bytes and from the batch recipe.
         self._unmodified_image = ref(self.image) if self._copy_source else None
 
+    def _reopen_saved_image(self, path: str, state: dict) -> bool:
+        self._preserve_ui_on_next_load = state
+        suppressed = getattr(self, "_suppress_save_dialog_paths", None)
+        if suppressed is None:
+            suppressed = self._suppress_save_dialog_paths = set()
+        key = os.path.normcase(os.path.abspath(path))
+        was_suppressed = key in suppressed
+        suppressed.add(key)
+        try:
+            if self.open_image_from_path(path):
+                return True
+            log_debug("[save] file written; expected image was not reopened:", path)
+        except Exception as error:
+            log_debug("[save] file written; reopen failed:", path, repr(error))
+        finally:
+            if self._preserve_ui_on_next_load is state:
+                self._preserve_ui_on_next_load = None
+            if not was_suppressed:
+                suppressed.discard(key)
+        return False
+
     def save_cropped(self, rect):
         if self.image is None:
             return False, "画像が読み込まれていません"
@@ -13507,23 +13530,9 @@ class CropperApp(QtWidgets.QMainWindow):
                         except Exception as e:
                             log_debug("[save] fixed now read error:", e)
 
-                        self._preserve_ui_on_next_load = state
-
-                        try:
-                            s = getattr(self, "_suppress_save_dialog_paths", None)
-                            if s is None:
-                                s = set()
-                                self._suppress_save_dialog_paths = s
-                            s.add(os.path.normcase(os.path.abspath(dst_path)))
-                        except Exception:
-                            pass
-
-                        try:
-                            self.open_image_from_path(dst_path)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                        self._reopen_saved_image(dst_path, state)
+                except Exception as error:
+                    log_debug("[save] file written; reopen setup failed:", dst_path, repr(error))
 
                 # サムネキャッシュ無効化（パスが確定してから）
                 try:
