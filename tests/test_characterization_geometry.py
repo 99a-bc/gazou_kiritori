@@ -4,13 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import io
-import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-
-sys.dont_write_bytecode = True
 
 # The application deliberately preloads Torch before importing PyQt6.  Import it
 # before asking the shared helper for a QApplication so this test preserves that
@@ -26,7 +22,6 @@ from PIL import Image
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 
 
 class _MouseMoveEvent:
@@ -503,18 +498,6 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
             fixed_rect.getRect(),
         )
         self.assertEqual(self.label.fixed_crop_size, (4, 2))
-
-
-def tearDownModule() -> None:
-    """Remove bytecode produced before this test module disabled cache writes."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

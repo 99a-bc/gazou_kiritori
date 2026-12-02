@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 import zipfile
 from collections import OrderedDict
@@ -11,8 +10,6 @@ from io import BytesIO
 from pathlib import Path
 from typing import Iterator
 
-
-sys.dont_write_bytecode = True
 
 try:
     from tests.helpers import temporary_directory
@@ -23,7 +20,6 @@ import gazou_kiritori as application
 from vfs_memzip import MemZipRegistry
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 
 
 class MemZipRegistryCleanupRegressionTests(unittest.TestCase):
@@ -284,18 +280,6 @@ class ApplicationMemZipRetentionRegressionTests(unittest.TestCase):
                 application._MEM_ZIP_REGISTRY.get_bytes(memzip_id),
                 registered_bytes,
             )
-
-
-def tearDownModule() -> None:
-    """Remove bytecode produced while unittest discovery imported this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

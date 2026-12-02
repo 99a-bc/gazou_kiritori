@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import threading
 import unittest
 import zipfile
@@ -13,8 +12,6 @@ from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-
-sys.dont_write_bytecode = True
 
 try:
     from tests.helpers import create_test_zip, temporary_directory
@@ -28,7 +25,6 @@ import gazou_kiritori as application
 from PIL import Image
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 EVENT_TIMEOUT_SECONDS = 5.0
 
 
@@ -296,18 +292,6 @@ class ArchiveCoverThumbnailRegressionTests(unittest.TestCase):
         with Image.open(BytesIO(png)) as generated:
             generated.load()
             self.assertEqual(generated.format, "PNG")
-
-
-def tearDownModule() -> None:
-    """Remove bytecode created while unittest discovered this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

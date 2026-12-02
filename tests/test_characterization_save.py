@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import unittest
 import zipfile
 from collections import OrderedDict
@@ -12,8 +11,6 @@ from io import BytesIO
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest import mock
-
-sys.dont_write_bytecode = True
 
 # The application deliberately preloads Torch before importing PyQt6. Import it
 # before QtCore so discovery keeps the production import order.
@@ -28,7 +25,6 @@ from PIL import Image, ImageDraw, PngImagePlugin
 from PyQt6 import QtCore
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 SAVE_METHODS = (
     "_set_editable_image",
     "_ensure_jpeg_compatible",
@@ -1226,18 +1222,6 @@ class SaveCollisionAndFailureCharacterizationTests(unittest.TestCase):
                 )
             finally:
                 image.close()
-
-
-def tearDownModule() -> None:
-    """Remove bytecode produced while unittest discovery imported this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

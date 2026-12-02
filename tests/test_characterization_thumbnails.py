@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gc
 import os
-import sys
 import unittest
 import zipfile
 from collections import OrderedDict
@@ -13,8 +12,6 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
-
-sys.dont_write_bytecode = True
 
 # The application deliberately preloads Torch before importing PyQt6.
 import gazou_kiritori as application
@@ -36,7 +33,6 @@ from PIL import Image
 from PyQt6 import QtCore, QtGui
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 
 
 def _png_bytes(
@@ -1036,18 +1032,6 @@ class ThumbnailResultGenerationTests(_ThumbnailTestCase):
         self.assertEqual(task.row, 3)
         self.assertFalse(hasattr(task, "path"))
         self.assertFalse(hasattr(task, "gen"))
-
-
-def tearDownModule() -> None:
-    """Remove bytecode created while unittest discovered this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

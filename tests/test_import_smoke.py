@@ -12,8 +12,6 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-sys.dont_write_bytecode = True
-
 try:
     from tests.helpers import (
         create_test_image,
@@ -33,7 +31,6 @@ from PIL import Image
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 IMPORT_PROBE_PREFIX = "GAZOU_KIRITORI_IMPORT_PROBE="
 IMPORT_PROBE = textwrap.dedent(
     f"""
@@ -219,18 +216,6 @@ class TemporaryDataHelperTests(unittest.TestCase):
                 )
 
         self.assertFalse(temporary_root.exists())
-
-
-def tearDownModule() -> None:
-    """Remove bytecode produced before this test module disabled cache writes."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

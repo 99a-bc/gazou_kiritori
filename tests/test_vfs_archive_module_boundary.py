@@ -13,8 +13,6 @@ import zipfile
 from pathlib import Path
 
 
-sys.dont_write_bytecode = True
-
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 PROBE_PREFIX = "VFS_ARCHIVE_IMPORT_PROBE="
 IMPORT_PROBE = textwrap.dedent(

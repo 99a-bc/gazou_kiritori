@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-
-sys.dont_write_bytecode = True
 
 try:
     from tests.helpers import temporary_directory

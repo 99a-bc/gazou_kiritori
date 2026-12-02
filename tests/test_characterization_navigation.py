@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-
-sys.dont_write_bytecode = True
 
 # The application deliberately preloads Torch before importing PyQt6.
 import gazou_kiritori as application
@@ -21,7 +17,6 @@ except ModuleNotFoundError:
 from PyQt6 import QtCore, QtWidgets
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 
 
 class _RecordingPool:
@@ -503,18 +498,6 @@ class CustomListViewKeyBehaviorTests(_NavigationTestCase):
 
                 self.assertTrue(event.ignored)
                 self.assertFalse(event.accepted)
-
-
-def tearDownModule() -> None:
-    """Remove bytecode created while unittest discovered this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":
