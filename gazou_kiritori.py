@@ -11909,7 +11909,7 @@ class CropperApp(QtWidgets.QMainWindow):
             pass
 
         # 次回クリックで選択モデルが反映されるように破棄
-        self.bg_manager = None
+        self._release_background_manager()
 
         # ログだけ出す（ツールチップは _update_bg_remove_button_enabled に任せる）
         try:
@@ -11924,6 +11924,15 @@ class CropperApp(QtWidgets.QMainWindow):
             self._update_bg_remove_button_enabled()
         except Exception:
             pass
+
+    def _release_background_manager(self) -> None:
+        manager = self.bg_manager
+        self.bg_manager = None
+        if manager is not None:
+            try:
+                manager.close()
+            except Exception as error:
+                log_debug("[BG] background manager cleanup failed:", repr(error))
 
     def _install_bg_model_menu(self, menubar: QtWidgets.QMenuBar):
         """メニューバーに『背景切り抜きモデル』メニューを追加"""
@@ -16270,5 +16279,6 @@ if __name__ == "__main__":
     """)
 
     win = CropperApp()
+    app.aboutToQuit.connect(win._release_background_manager)
     win.show()
     sys.exit(app.exec())
