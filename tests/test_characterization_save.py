@@ -509,6 +509,30 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(mock.patch.object(application, "_IMG_CACHE", OrderedDict()))
 
+    def test_decode_crossing_a_source_change_does_not_publish_stale_cache(self):
+        with temporary_directory() as root:
+            source = root / "source.png"
+            with Image.new("RGB", (4, 3), "red") as red:
+                red.save(source)
+            open_image = application.open_image_any
+            replacement = root / "replacement.png"
+            with Image.new("RGB", (5, 3), "blue") as blue:
+                blue.save(replacement)
+
+            def read_previous_version(path):
+                old = open_image(path)
+                replacement.replace(source)
+                return old
+
+            with mock.patch.object(application, "open_image_any", side_effect=read_previous_version):
+                with application._load_editable_image(str(source))[0] as old:
+                    self.assertEqual(old.getpixel((0, 0)), (255, 0, 0))
+            self.assertEqual(application._IMG_CACHE, {})
+
+            with application._load_editable_image(str(source))[0] as current:
+                self.assertEqual(current.getpixel((0, 0)), (0, 0, 255))
+                self.assertIs(application._cache_get(str(source)), current)
+
     def test_unmodified_full_jpeg_is_copied_byte_for_byte_and_reopens(self) -> None:
         with temporary_directory(prefix="gazou-kiritori-full-copy-") as root:
             source = root / "source" / "photo.jpg"

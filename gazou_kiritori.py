@@ -75,6 +75,7 @@ from vfs_paths import (
 from collections import OrderedDict
 _IMG_CACHE = OrderedDict()
 _IMG_CACHE_MAX = 8
+_IMG_CACHE_LOCK = Lock()
 _SHUTDOWN_WORKER_WAIT_MS = 5000
 
 # --- zip内zip 用：メモリ上に展開した zip 本体 ---
@@ -117,61 +118,72 @@ def log_debug(*args, **kwargs):
         print(*args, **kwargs)
 
 def _sig_for(path_or_uri: str):
-    import os
     if is_zip_uri(path_or_uri):
         zp, inner = parse_zip_uri(path_or_uri)
-        with _lease_zip_cached(zp) as zf:
+        with _ARCHIVE_READER_CACHE.lease_with_signature(
+            zp, _open_zip_uncached, _archive_cache_signature,
+        ) as (zf, generation):
             # ★ まずケース非依存で実在名に解決
             inner2 = _zip_resolve_inner(zp, inner, reader=zf)
             try:
                 info = zf.getinfo(inner2)
-                return ("zip", norm_vpath(zp), inner2, info.CRC, info.file_size, info.date_time)
+                return ("zip", norm_vpath(zp), generation, inner2, info.CRC, info.file_size, info.date_time)
             except KeyError:
                 # 署名が取れないときは ZIP + inner（正規化）の簡易署名で代用（キャッシュ精度は下がるが動作はする）
-                return ("zip", norm_vpath(zp), inner.lower())
-    else:
-        st = os.stat(path_or_uri)
-        return ("disk", norm_vpath(path_or_uri), st.st_mtime_ns, st.st_size)
+                return ("zip", norm_vpath(zp), generation, inner.lower())
+    return ("disk", norm_vpath(path_or_uri), *physical_archive_signature(path_or_uri))
 
-def _cache_get(path_or_uri):
-    key = norm_vpath(path_or_uri)
+def _image_source_signature(path_or_uri):
     try:
-        sig = _sig_for(path_or_uri)  # ← ここで getinfo が落ちることがある
-    except Exception as e:
-        log_debug(f"[img-cache] MISS key={key} (sig error: {e})")
+        return _sig_for(path_or_uri)
+    except Exception as error:
+        log_debug(f"[img-cache] MISS key={path_or_uri} (sig error: {error})")
         return None
 
-    item = _IMG_CACHE.get(key)
-    if item and item['sig'] == sig:
-        log_debug(f"[img-cache] HIT  key={key}")
-        _IMG_CACHE.move_to_end(key)
-        return item['img']
 
+def _image_cache_entry(path_or_uri, sig):
+    if sig is None:
+        return None
+    key = norm_vpath(path_or_uri)
+    with _IMG_CACHE_LOCK:
+        item = _IMG_CACHE.get(key)
+        if item is not None and item["sig"] == sig:
+            log_debug(f"[img-cache] HIT  key={key}")
+            _IMG_CACHE.move_to_end(key)
+            return item
     log_debug(f"[img-cache] MISS key={key}")
     return None
 
-def _cache_put(path_or_uri, img, *, copy_source=None):
+
+def _cache_get(path_or_uri):
+    item = _image_cache_entry(path_or_uri, _image_source_signature(path_or_uri))
+    return item["img"] if item is not None else None
+
+
+def _cache_put(path_or_uri, img, *, copy_source=None, signature=None):
     key = norm_vpath(path_or_uri)
-    sig = _sig_for(path_or_uri)
-    _IMG_CACHE[key] = {"sig": sig, "img": img, "copy_source": copy_source}
-    _IMG_CACHE.move_to_end(key)
-    # ★ 追加：格納ログ & 現在サイズ
-    log_debug(f"[img-cache] PUT  key={key}  size={len(_IMG_CACHE)}/{_IMG_CACHE_MAX}")
-    while len(_IMG_CACHE) > _IMG_CACHE_MAX:
-        evk, _ = _IMG_CACHE.popitem(last=False)
-        log_debug(f"[img-cache] EVICT {evk}")
+    sig = _sig_for(path_or_uri) if signature is None else signature
+    with _IMG_CACHE_LOCK:
+        _IMG_CACHE[key] = {"sig": sig, "img": img, "copy_source": copy_source}
+        _IMG_CACHE.move_to_end(key)
+        log_debug(f"[img-cache] PUT  key={key}  size={len(_IMG_CACHE)}/{_IMG_CACHE_MAX}")
+        while len(_IMG_CACHE) > _IMG_CACHE_MAX:
+            evk, _ = _IMG_CACHE.popitem(last=False)
+            log_debug(f"[img-cache] EVICT {evk}")
 
 def is_image_name(name: str) -> bool:
     return _ext(name) in IMAGE_EXTS
 
 
 def _load_editable_image(path):
-    image = _cache_get(path)
-    if image is not None:
-        return image, _IMG_CACHE[norm_vpath(path)].get("copy_source")
+    signature = _image_source_signature(path)
+    item = _image_cache_entry(path, signature)
+    if item is not None:
+        return item["img"], item.get("copy_source")
     captured = None if is_zip_uri(path) else load_copy_source(path)
     image, copy_source = captured if captured is not None else (open_image_any(path), None)
-    _cache_put(path, image, copy_source=copy_source)
+    if signature is not None and _image_source_signature(path) == signature:
+        _cache_put(path, image, copy_source=copy_source, signature=signature)
     return image, copy_source
 
 def _register_mem_zip(parent_zip_path: str, inner_name: str) -> str:
@@ -320,31 +332,32 @@ def _cleanup_application_resources(thread_pool=None) -> bool:
         )
         return False
 
-    closed_image_ids: set[int] = set()
-    for item in tuple(_IMG_CACHE.values()):
+    with _IMG_CACHE_LOCK:
+        closed_image_ids: set[int] = set()
+        for item in tuple(_IMG_CACHE.values()):
+            try:
+                image = item.get("img") if isinstance(item, dict) else None
+                if image is None:
+                    continue
+                image_id = id(image)
+                if image_id in closed_image_ids:
+                    continue
+                closed_image_ids.add(image_id)
+                close = getattr(image, "close", None)
+                if callable(close):
+                    close()
+            except Exception as error:
+                _log_shutdown_cleanup_issue(
+                    f"[shutdown] image cleanup failed: {error!r}"
+                )
+
         try:
-            image = item.get("img") if isinstance(item, dict) else None
-            if image is None:
-                continue
-            image_id = id(image)
-            if image_id in closed_image_ids:
-                continue
-            closed_image_ids.add(image_id)
-            close = getattr(image, "close", None)
-            if callable(close):
-                close()
+            _IMG_CACHE.clear()
         except Exception as error:
             _log_shutdown_cleanup_issue(
-                f"[shutdown] image cleanup failed: {error!r}"
+                f"[shutdown] image cache cleanup failed: {error!r}"
             )
-
-    try:
-        _IMG_CACHE.clear()
-    except Exception as error:
-        _log_shutdown_cleanup_issue(
-            f"[shutdown] image cache cleanup failed: {error!r}"
-        )
-        return False
+            return False
 
     return True
 
