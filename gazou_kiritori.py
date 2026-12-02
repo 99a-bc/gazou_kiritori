@@ -7950,14 +7950,6 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception as e:
             log_debug(f"[open-folder] failed: {e}")
 
-    def _open_save_folder_link(self, href: str):
-        try:
-            path = QtCore.QUrl(href).toLocalFile() or href
-            if path and os.path.isdir(path):
-                os.startfile(path)  # Windows Explorerで開く
-        except Exception as e:
-            log_debug(f"[open-folder] failed: {e}")
-
     def _open_explorer_select(self, target: str) -> None:
         """Windows Explorer で target を開く。ファイルなら選択状態にする。"""
         try:
@@ -12609,48 +12601,6 @@ class CropperApp(QtWidgets.QMainWindow):
                     ov, gap=getattr(self, "nudge_gap_px", 4)
                 )
 
-    def open_nudge_overlay(self):
-        """微調整パネルを ActionPanel の少し上に出す。既存があれば再利用してカウンタ維持。"""
-        dlg = getattr(self, "_nudge_overlay", None)
-
-        # 既存があればそれを“そのまま”再表示（作り直さない）
-        if dlg is not None:
-            try:
-                gap = getattr(self, "nudge_gap_px", 4)
-                # ActionPanel の直上に寄せ直す
-                self._position_nudge_overlay_above_action(dlg, gap)
-            except Exception:
-                pass
-            dlg.show()
-            dlg.raise_()
-            return
-
-        # ここに来るのは「まだ一度も作っていない」場合だけ
-        dlg = MovableNudgePanel(self, self.nudge_edge)
-        self._nudge_overlay = dlg
-
-        # 比率固定＆基準サイズの同期
-        if hasattr(dlg, "set_aspect_button_state"):
-            dlg.set_aspect_button_state(bool(getattr(self.label, "_aspect_lock", False)))
-        base_wh = getattr(self.label, "_aspect_base_wh", None)
-        if hasattr(dlg, "update_aspect_base"):
-            dlg.update_aspect_base(base_wh)
-
-        # 閉じられたときだけ参照クリア（hide のときはクリアしない）
-        dlg.destroyed.connect(lambda *_: setattr(self, "_nudge_overlay", None))
-
-        # 初回の位置決め→表示
-        gap = getattr(self, "nudge_gap_px", 4)
-        QtCore.QTimer.singleShot(0, lambda d=dlg, g=gap: self._position_nudge_overlay_above_action(d, g))
-        dlg.show(); dlg.raise_()
-        def close_nudge_overlay(self):
-            for name in ("_nudge_overlay",):
-                w = getattr(self, name, None)
-                if w is not None:
-                    try: w.close()
-                    except Exception: pass
-                    finally: setattr(self, name, None)
-
     def _position_nudge_overlay(self, dlg, gap=8):
         panel = getattr(self, "_action_panel", None)
         if panel and panel.isVisible():
@@ -13171,24 +13121,6 @@ class CropperApp(QtWidgets.QMainWindow):
         x, y = self._constrain_to_screen(x, y, dw, dh, margin)
         dlg.move(x, y)
 
-    def _suspend_nudge_overlay(self, hide: bool):
-        """True=一時的に隠す / False=再表示しつつ保存パネルの近くに寄せ直す"""
-        ov = getattr(self, "_nudge_overlay", None)
-        if not ov:
-            return
-        try:
-            if hide:
-                ov.hide()
-            else:
-                # 調整モード中＆アクションパネルが出ているなら寄せ直して再表示
-                if getattr(self.label, "adjust_mode", False):
-                    ap = getattr(self, "_action_panel", None)
-                    if ap and ap.isVisible():
-                        self._position_nudge_overlay(ov, gap=getattr(self, "nudge_gap_px", 8))
-                ov.show()
-        except Exception:
-            pass
-    
     def _current_fixed_label_rect(self):
         return self.label._fixed_rect_labelcoords()
     
