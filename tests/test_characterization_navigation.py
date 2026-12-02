@@ -155,6 +155,18 @@ class _NavigationTestCase(unittest.TestCase):
 
 
 class ThumbnailRowNavigationTests(_NavigationTestCase):
+    def test_focus_scroll_selection_and_preview_keep_existing_order(self):
+        subject, listview = self.make_navigator(
+            ["first.png", "second.png"], current_row=0, current_valid=True,
+        )
+        events = []
+        listview.setFocus = lambda _reason: events.append("focus")
+        listview.scrollTo = lambda index, _hint: events.append(("scroll", index.row()))
+        listview.setCurrentIndex = lambda index: events.append(("select", index.row()))
+        subject._preview_from_thumb_index = lambda index: events.append(("preview", index.row()))
+        application.CropperApp._move_thumb_focus(subject, 1)
+        self.assertEqual(events, ["focus", ("scroll", 1), ("select", 1), ("preview", 1)])
+
     def test_empty_list_does_not_select_scroll_focus_or_preview(self) -> None:
         for delta in (-1, 1):
             with self.subTest(delta=delta):

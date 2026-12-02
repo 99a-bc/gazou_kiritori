@@ -35,6 +35,7 @@ from image_save import (
 )
 from app_settings import StartupSettings
 from crop_geometry import CropBox, ViewTransform
+from navigation import adjacent_thumbnail_row
 
 # ===== Background removal (optional) =====
 try:
@@ -8940,25 +8941,12 @@ class CropperApp(QtWidgets.QMainWindow):
             return
 
         cur = lv.currentIndex()
-        row = cur.row() if cur.isValid() else (0 if m.rowCount() > 0 else -1)
-        if row < 0:
+        new_row = adjacent_thumbnail_row(
+            cur.row() if cur.isValid() else None, m.rowCount(), delta,
+            loop=bool(getattr(self, "_thumb_loop_enabled", False)),
+        )
+        if new_row is None:
             return
-
-        count = m.rowCount()
-        if count <= 0:
-            return
-
-        new_row = row + delta
-        loop_on = bool(getattr(self, "_thumb_loop_enabled", False))
-        if loop_on:
-            if new_row < 0:
-                new_row = count - 1
-            elif new_row >= count:
-                new_row = 0
-        else:
-            new_row = max(0, min(count - 1, new_row))
-            if new_row == row:
-                return
 
         idx = m.index(new_row, 0)
 
