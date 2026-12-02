@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import QSizePolicy, QMessageBox, QDialogButtonBox
 from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
 from image_save import load_copy_source, save_encoded_image, save_full_lossy_image
+from app_settings import StartupSettings
 
 # ===== Background removal (optional) =====
 try:
@@ -5800,29 +5801,20 @@ class CropperApp(QtWidgets.QMainWindow):
         ini_path = os.path.join(config_dir, "settings.ini")
 
         self.settings = QtCore.QSettings(ini_path, QtCore.QSettings.Format.IniFormat)
-    
-        self.overwrite_mode   = bool(self.settings.value("overwrite_mode", False, type=bool))
+        initial = StartupSettings.read(self.settings)
+        self.overwrite_mode = initial.overwrite_mode
 
-        self.show_save_dialog_on_load = bool(self.settings.value("show_save_dialog_on_load", False, type=bool))
-        self.save_dest_mode  = str(self.settings.value("save_dest_mode", "same"))
-        self.save_custom_dir = str(self.settings.value("save_custom_dir", "", type=str))
+        self.show_save_dialog_on_load = initial.show_save_dialog_on_load
+        self.save_dest_mode = initial.save_dest_mode
+        self.save_custom_dir = initial.save_custom_dir
         # 現在の保存先表示を初期化
         self.save_folder = str(getattr(self, "save_folder", ""))
 
-        self.thumb_scroll_step = int(self.settings.value("thumb_scroll_step", 50,   type=int))
-        self.hq_zoom          = bool(self.settings.value("hq_zoom", False,          type=bool))
-
-        # ★ ループ状態を設定から復元（なければ False）
-        self._thumb_loop_enabled = bool(self.settings.value("thumb_loop_enabled", False, type=bool))
-
-        # 矩形を画像内に制限（設定から復元。なければ OFF）
-        self.constrain_crop_to_image = bool(
-            self.settings.value("constrain_crop_to_image", False, type=bool)
-        )
-
-        self.alpha_output_format = self.settings.value("alpha_output_format", "png", type=str).lower()
-        if self.alpha_output_format not in ("png", "webp"):
-            self.alpha_output_format = "png"
+        self.thumb_scroll_step = initial.thumb_scroll_step
+        self.hq_zoom = initial.hq_zoom
+        self._thumb_loop_enabled = initial.thumb_loop_enabled
+        self.constrain_crop_to_image = initial.constrain_crop_to_image
+        self.alpha_output_format = initial.alpha_output_format
 
         # --- DnD後の保存先ダイアログ遅延用フラグ（Explorerフリーズ回避） ---
         self._defer_save_dialog_once = False   # ← ここに追加
