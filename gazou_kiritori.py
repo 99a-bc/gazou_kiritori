@@ -8,6 +8,7 @@ import time
 import tempfile
 import subprocess
 from threading import Lock
+from dataclasses import dataclass
 from pathlib import Path
 from io import BytesIO
 from weakref import ref
@@ -4954,33 +4955,45 @@ class CropLabel(QtWidgets.QLabel):
         self._gesture_path = QtGui.QPainterPath()
         self.update()
 
+@dataclass(frozen=True)
+class _ThumbnailJob:
+    row: int
+    path: str
+    key: str
+    generation: int
+    size: tuple[int, int]
+    revision: int
+    cached: tuple[object, bytes] | None
+
+
 class _ThumbTask(QtCore.QRunnable):
-    def __init__(self, fn, row):
+    def __init__(self, fn, row, job=None):
         super().__init__()
         self.fn = fn
         self.row = row
+        self.job = job
 
     def run(self):
-        self.fn(self.row)
+        self.fn(self.job if self.job is not None else self.row)
 
 class _DirOverlayTask(QtCore.QRunnable):
     """
     フォルダ/zip内の画像から“1枚だけ”をPNGにして dirOverlayReady を投げる（軽量版）
     ※ 超巨大画像はプレビューをあきらめてスキップする
     """
-    def __init__(self, model, row: int, path: str, gen: int):
+    def __init__(self, model, job: _ThumbnailJob):
         super().__init__()
         self.model = model
-        self.row = row
-        self.path = path
-        self.gen = gen
+        self.job = job
+        self.row = job.row
+        self.path = job.path
 
     def run(self):
         from PIL import Image, ImageOps
         from io import BytesIO
 
         # ★ フォルダが切り替わっていたら即終了
-        if self.gen != getattr(self.model, "_gen", 0):
+        if not self.model._job_is_current(self.job):
             return
 
         # ★ 計測開始
@@ -4998,7 +5011,7 @@ class _DirOverlayTask(QtCore.QRunnable):
             """dirpath 直下に画像が無ければ、子フォルダをたどりながら再帰的に 1 枚探す"""
 
             # ★ フォルダ切り替え後は探索自体を打ち切る
-            if self.gen != getattr(self.model, "_gen", 0):
+            if not self.model._job_is_current(self.job):
                 return None
 
             if depth > max_depth:
@@ -5033,7 +5046,7 @@ class _DirOverlayTask(QtCore.QRunnable):
 
             for sub in dirs:
                 # ★ ここでも世代が変わってたら即やめる
-                if self.gen != getattr(self.model, "_gen", 0):
+                if not self.model._job_is_current(self.job):
                     return None
                 pick = first_image_recursive(sub, depth + 1, max_depth)
                 if pick:
@@ -5047,13 +5060,13 @@ class _DirOverlayTask(QtCore.QRunnable):
             return  # 何も無ければ何もしない
 
         # ★ 画像を開く前にも一応チェック（フォルダ切り替え済みなら無駄仕事しない）
-        if self.gen != getattr(self.model, "_gen", 0):
+        if not self.model._job_is_current(self.job):
             _dbg_time(f"[overlay] end   row={self.row} path={self.path} (gen changed before open)", t0)
             return
 
         # サムネイルサイズから、オーバーレイ用の最大ピクセルを決める
         try:
-            max_px = max(self.model.thumb_size)
+            max_px = max(self.job.size)
             max_px = max(256, min(512, int(max_px * 1.2)))
         except Exception:
             max_px = 256
@@ -5080,7 +5093,7 @@ class _DirOverlayTask(QtCore.QRunnable):
                             return
 
                         # ★ ここでも途中でフォルダ変わってたらやめる
-                        if self.gen != getattr(self.model, "_gen", 0):
+                        if not self.model._job_is_current(self.job):
                             _dbg_time(f"[overlay] end   row={self.row} path={self.path} (gen changed mid-zip)", t0)
                             return
 
@@ -5099,7 +5112,7 @@ class _DirOverlayTask(QtCore.QRunnable):
                     _dbg_time(f"[overlay] end   row={self.row} path={self.path} (huge file)", t0)
                     return
 
-                if self.gen != getattr(self.model, "_gen", 0):
+                if not self.model._job_is_current(self.job):
                     _dbg_time(f"[overlay] end   row={self.row} path={self.path} (gen changed mid-file)", t0)
                     return
 
@@ -5130,15 +5143,13 @@ class _DirOverlayTask(QtCore.QRunnable):
             return
 
         # ★ emit 直前にも世代チェック（切り替え後のゴミを飛ばす）
-        if self.gen != getattr(self.model, "_gen", 0):
+        if not self.model._job_is_current(self.job):
             _dbg_time(f"[overlay] end   row={self.row} path={self.path} (gen changed before emit)", t0)
             return
 
         # 3) モデルへ通知（UIスレッド側で _apply_dir_overlay → _compose_folder_pm が走る）
         try:
-            self.model.dirOverlayReady.emit(
-                self.row, self.path, png_bytes, self.gen
-            )
+            self.model._overlayJobReady.emit(self.job, png_bytes)
         except Exception:
             # モデルが既に破棄されている等
             pass
@@ -5151,6 +5162,9 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
     thumbReady = QtCore.pyqtSignal(int, str, bytes, int)  # row, path, png, gen
     dirReady = QtCore.pyqtSignal(int, str)                # ベースのフォルダ絵を即時セット
     dirOverlayReady = QtCore.pyqtSignal(int, str, bytes, int)  # 中身プレビューPNGが出来たら上書き
+    _imageJobReady = QtCore.pyqtSignal(object, bytes, object)
+    _directoryJobReady = QtCore.pyqtSignal(object)
+    _overlayJobReady = QtCore.pyqtSignal(object, bytes)
 
     # 共有キャッシュ（パス→(mtime, QPixmap)）
     _cache: dict[str, tuple[object, bytes]] = {}
@@ -5163,10 +5177,10 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         self._pool = QtCore.QThreadPool.globalInstance()  # 共有プールを使う
 
-        # 共有キャッシュ、保留行、強制再生成フラグ
+        # キャッシュと保留行はモデルのスレッドで更新する。
         self._cache: dict[str, tuple[object, bytes]] = {}
         self._pending_rows: set[int] = set()
-        self._force_rebuild: set[str] = set()
+        self._revisions: dict[str, int] = {}
 
         # ★ このモデル“インスタンス”に固有の世代トークン
         #    （新インスタンスごとに変わればOK。加算式は不要）
@@ -5174,8 +5188,37 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         # サムネ完成シグナル（row, path, png_bytes, gen）
         self.thumbReady.connect(self._apply_thumb)
-        self.dirReady.connect(self._set_dir_thumb)
+        self._imageJobReady.connect(self._finish_thumb)
+        self._directoryJobReady.connect(self._finish_directory)
+        self._overlayJobReady.connect(self._finish_overlay)
         self.dirOverlayReady.connect(self._apply_dir_overlay) 
+
+    def _make_thumb_job(self, row: int) -> _ThumbnailJob:
+        path = self.image_list[row]
+        key = norm_vpath(path)
+        return _ThumbnailJob(
+            row, path, key, self._gen, tuple(self.thumb_size),
+            self._revisions.get(key, 0), self._cache.get(key),
+        )
+
+    def _job_is_current(self, job: _ThumbnailJob) -> bool:
+        paths = self.image_list
+        return (
+            job.generation == self._gen
+            and job.size == tuple(self.thumb_size)
+            and job.revision == self._revisions.get(job.key, 0)
+            and 0 <= job.row < len(paths)
+            and paths[job.row] == job.path
+        )
+
+    def _queue_thumb(self, row: int) -> None:
+        job = self._make_thumb_job(row)
+        self._pending_rows.add(row)
+        try:
+            self._pool.start(_ThumbTask(self._generate_thumb, row, job))
+        except Exception:
+            self._pending_rows.discard(row)
+            raise
 
     def invalidate_path(self, path: str):
         # VFS/zip:// も壊さない統一キー
@@ -5184,51 +5227,19 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
         except Exception:
             key = path
 
-        # 既存キャッシュ破棄＆次の1回は強制再生成
-        try:
-            self._cache.pop(key, None)
-            self._force_rebuild.add(key)
-        except Exception:
-            pass
+        self._cache.pop(key, None)
+        self._revisions[key] = self._revisions.get(key, 0) + 1
 
-        # row を“同じ正規化キー”で探す
-        row = -1
-        try:
-            for i, p in enumerate(self.image_list):
-                try:
-                    if norm_vpath(p) == key:
-                        row = i
-                        break
-                except Exception:
-                    if p == path:
-                        row = i
-                        break
-        except Exception:
-            row = -1
-
-        if row < 0:
-            return
-
-        # 既存スロットを空にして再キュー
-        try:
-            if 0 <= row < len(self.thumbnails):
-                self.thumbnails[row] = None
-        except Exception:
-            pass
-
-        try:
-            self._pending_rows.discard(row)
-            self._pending_rows.add(row)
-            self._pool.start(_ThumbTask(self._generate_thumb, row))
-        except Exception:
-            pass
-
-        # 表示更新通知
-        try:
+        for row, candidate in enumerate(self.image_list):
+            if norm_vpath(candidate) != key:
+                continue
+            self.thumbnails[row] = None
+            try:
+                self._queue_thumb(row)
+            except Exception as error:
+                log_debug("[thumb] invalidate queue failed:", error)
             idx = self.index(row, 0)
             self.dataChanged.emit(idx, idx, [QtCore.Qt.ItemDataRole.DecorationRole])
-        except Exception:
-            pass
 
     def _system_dir_icon(self, path: str) -> QtGui.QIcon:
         """サムネ用：フォルダ or zip のアイコンを返す
@@ -5279,25 +5290,29 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         return ico
 
-    @QtCore.pyqtSlot(int, str)
-    def _set_dir_thumb(self, row: int, path: str):
-        # モデル更新中のズレをガード
-        if not (0 <= row < len(self.image_list)):
-            return
-        if self.image_list[row] != path:
+    @QtCore.pyqtSlot(object)
+    def _finish_directory(self, job: _ThumbnailJob):
+        if not self._job_is_current(job):
             return
 
         # まずは“フォルダだけ”の絵を即時反映
-        pm = self._compose_folder_pm(path, None)   # ★ overlay なし
-        self.thumbnails[row] = pm
-        idx = self.index(row, 0)
+        pm = self._compose_folder_pm(job.path, None)
+        self.thumbnails[job.row] = pm
+        idx = self.index(job.row, 0)
         self.dataChanged.emit(idx, idx, [QtCore.Qt.ItemDataRole.DecorationRole])
+        self.dirReady.emit(job.row, job.path)
 
         # 中身プレビュー（フォルダ内の画像から1枚作る）を非同期で作成 → 後で上書き
-        try:
-            self._pool.start(_DirOverlayTask(self, row, path, self._gen))
-        except Exception:
-            pass
+        if self._job_is_current(job):
+            try:
+                self._pool.start(_DirOverlayTask(self, job))
+            except Exception as error:
+                log_debug("[thumb] overlay queue failed:", error)
+
+    @QtCore.pyqtSlot(object, bytes)
+    def _finish_overlay(self, job: _ThumbnailJob, png_bytes: bytes):
+        if self._job_is_current(job):
+            self.dirOverlayReady.emit(job.row, job.path, png_bytes, job.generation)
         
     @QtCore.pyqtSlot(int, str, bytes, int)
     def _apply_dir_overlay(self, row: int, path: str, png_bytes: bytes, gen: int):
@@ -5384,12 +5399,15 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         return pm
 
-    def _generate_thumb(self, row: int):
-        if not (0 <= row < len(self.image_list)):
+    def _generate_thumb(self, job: _ThumbnailJob | int):
+        if isinstance(job, int):
+            if not (0 <= job < len(self.image_list)):
+                return
+            job = self._make_thumb_job(job)
+        if not self._job_is_current(job):
             return
 
-        path = self.image_list[row]
-        key = norm_vpath(path)
+        row, path, key = job.row, job.path, job.key
 
         try:
             is_dir = vfs_is_dir(path)
@@ -5398,7 +5416,7 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         if is_dir:
             # ★ フォルダ／圧縮ファイルアイコンは別経路（オーバーレイ側）で処理
-            self.dirReady.emit(row, path)
+            self._directoryJobReady.emit(job)
             return
 
         # --- ここからは“画像ファイル”だけ ---
@@ -5416,46 +5434,38 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
             sig = None
 
         # キャッシュヒットチェック
-        if key not in self._force_rebuild:
-            cached = self._cache.get(key)
-            if sig is not None and cached and cached[0] == sig:
-                # 通常の「署名一致ヒット」
-                png_bytes = cached[1]
-                log_debug(f"[thumb] HIT  row={row} key={key}")
-                self.thumbReady.emit(row, path, png_bytes, self._gen)
-                _dbg_time(f"[thumb] gen end (HIT) row={row} key={key}", t0)
-                return
-
-            # ★ 署名が取れなかった（sig is None）場合でも、
-            #    一度キャッシュしてある絵があればそれをそのまま再利用する。
-            #    → 物理ファイルが消えていても「最後に見えていたサムネ」を維持できる。
-            if sig is None and cached:
-                png_bytes = cached[1]
-                log_debug(f"[thumb] HIT(reuse) row={row} key={key} (sig=None)")
-                self.thumbReady.emit(row, path, png_bytes, self._gen)
-                _dbg_time(f"[thumb] gen end (HIT-reuse) row={row} key={key}", t0)
-                return
+        cached = job.cached
+        # 消えたファイルは同じサイズで最後に見えていたサムネを維持する。
+        if cached is not None and (sig is None or cached[0] == sig):
+            self._imageJobReady.emit(job, cached[1], None)
+            _dbg_time(f"[thumb] gen end (HIT) row={row} key={key}", t0)
+            return
 
         log_debug(f"[thumb] MISS row={row} key={key} sig={sig}")
 
         # サムネ生成（画像のみ）
         try:
-            img = make_fixed_thumbnail_any(path, self.thumb_size)
+            img = make_fixed_thumbnail_any(path, job.size)
         except Exception:
             from PIL import Image
-            img = Image.new("RGB", self.thumb_size, (60, 60, 60))
+            img = Image.new("RGB", job.size, (60, 60, 60))
 
         from io import BytesIO
-        bio = BytesIO()
-        img.save(bio, format="PNG")
-        png_bytes = bio.getvalue()
+        with img, BytesIO() as bio:
+            img.save(bio, format="PNG")
+            png_bytes = bio.getvalue()
 
-        if sig is not None:
-            self._cache[key] = (sig, png_bytes)
-            log_debug(f"[thumb] PUT  row={row} key={key}")
-
-        self.thumbReady.emit(row, path, png_bytes, self._gen)
+        self._imageJobReady.emit(job, png_bytes, sig)
         _dbg_time(f"[thumb] gen end (MISS) row={row} key={key}", t0)
+
+    @QtCore.pyqtSlot(object, bytes, object)
+    def _finish_thumb(self, job: _ThumbnailJob, png_bytes: bytes, sig):
+        if not self._job_is_current(job):
+            return
+        if sig is not None:
+            self._cache[job.key] = (sig, png_bytes)
+            log_debug(f"[thumb] PUT  row={job.row} key={job.key}")
+        self.thumbReady.emit(job.row, job.path, png_bytes, job.generation)
 
     @QtCore.pyqtSlot(int, str, bytes, int)
     def _apply_thumb(self, row: int, path: str, png_bytes: bytes, gen: int) -> None:
@@ -5529,9 +5539,7 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
                 # ★ジョブ投入も“範囲内の行だけ”
                 if row not in self._pending_rows:
-                    self._pending_rows.add(row)
-                    # ワーカは row 番号に依存するので、投入前にもう一度行/パスを固定化しておくのが堅い
-                    self._pool.start(_ThumbTask(self._generate_thumb, row))
+                    self._queue_thumb(row)
                 return QtGui.QIcon(placeholder)
 
             return QtGui.QIcon(thumb)
@@ -5588,7 +5596,8 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         # リストを差し替え（外部参照を断つため必ず list() でコピー）
         self.image_list = list(image_list)
-        if thumb_size is not None:
+        if thumb_size is not None and tuple(thumb_size) != tuple(self.thumb_size):
+            self._cache.clear()
             self.thumb_size = thumb_size
 
         # 表示用サムネ配列と、進行中フラグをリセット
@@ -5598,11 +5607,7 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
         except Exception:
             self._pending_rows = set()
 
-        # 強制再生成フラグはクリア
-        try:
-            self._force_rebuild.clear()
-        except Exception:
-            self._force_rebuild = set()
+        self._revisions.clear()
 
         self.endResetModel()
 

@@ -888,22 +888,22 @@ class ThumbnailResultGenerationTests(_ThumbnailTestCase):
 
         self.assertEqual(_pixmap_rgb(model.thumbnails[0]), (70, 80, 90))
 
-    def test_running_task_uses_new_generation_and_relocates_after_reorder(
+    def test_running_task_cannot_adopt_new_generation_after_reorder(
         self,
     ) -> None:
-        # Current observed behavior: _generate_thumb captures its path early,
-        # but reads self._gen only when emitting. A reset during generation
-        # therefore lets old work adopt the new generation and follow its path.
         first = r"C:\images\first.png"
         second = r"C:\images\second.png"
-        model, _pool = self.make_model([first, second])
+        model, pool = self.make_model([first, second])
         old_generation = model._gen
 
         def reset_during_generation(
-            _path: str,
+            path: str,
             thumb_size: tuple[int, int],
         ) -> Image.Image:
-            model.reset_items([second, first])
+            self.assertEqual(path, first)
+            self.assertEqual(thumb_size, (80, 120))
+            model.reset_items([second, first], thumb_size=(40, 60))
+            model.data(model.index(1, 0), QtCore.Qt.ItemDataRole.DecorationRole)
             return Image.new("RGB", thumb_size, (31, 41, 51))
 
         with (
@@ -912,13 +912,69 @@ class ThumbnailResultGenerationTests(_ThumbnailTestCase):
                 application,
                 "make_fixed_thumbnail_any",
                 side_effect=reset_during_generation,
+            ) as generate,
+        ):
+            model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.DecorationRole)
+            pool.tasks[-1].run()
+            self.assertNotEqual(model._gen, old_generation)
+            self.assertEqual(model.thumbnails, [None, None])
+            self.assertEqual(model._cache, {})
+
+            generate.side_effect = lambda _path, size: Image.new(
+                "RGB", size, (131, 141, 151)
+            )
+            pool.tasks[-1].run()
+
+        self.assertIsNone(model.thumbnails[0])
+        self.assertEqual(model.thumbnails[1].size(), QtCore.QSize(40, 60))
+        self.assertEqual(_pixmap_rgb(model.thumbnails[1]), (131, 141, 151))
+
+    def test_old_queued_work_does_not_read_the_replacement_row(self) -> None:
+        model, pool = self.make_model(["old.png"])
+        model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.DecorationRole)
+        old = pool.tasks[-1]
+        model.reset_items(["new.png"])
+        model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.DecorationRole)
+        with (
+            mock.patch.object(application, "_sig_for", return_value=("sig",)),
+            mock.patch.object(
+                application, "make_fixed_thumbnail_any",
+                side_effect=lambda _path, size: Image.new("RGB", size, (12, 34, 56)),
+            ) as generate,
+        ):
+            old.run()
+            self.assertEqual(model.thumbnails, [None])
+            generate.assert_not_called()
+            pool.tasks[-1].run()
+            generate.assert_called_once_with("new.png", (80, 120))
+        self.assertEqual(_pixmap_rgb(model.thumbnails[0]), (12, 34, 56))
+
+    def test_invalidation_rejects_queued_same_path_image_and_cover_results(self) -> None:
+        path = "changing.png"
+        model, pool = self.make_model([path])
+        model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.DecorationRole)
+        old = pool.tasks[-1].job
+
+        # Model slots receive completed work after the file is replaced.
+        model.invalidate_path(path)
+        old_png = _png_bytes((10, 20, 30))
+        model._finish_thumb(old, old_png, ("old signature",))
+        model._finish_directory(old)
+        model._finish_overlay(old, old_png)
+        self.assertEqual(model.thumbnails, [None])
+        self.assertEqual(model._cache, {})
+        self.assertEqual(len(pool.tasks), 2)
+
+        with (
+            mock.patch.object(application, "_sig_for", return_value=("new signature",)),
+            mock.patch.object(
+                application, "make_fixed_thumbnail_any",
+                side_effect=lambda _path, size: Image.new("RGB", size, (70, 80, 90)),
             ),
         ):
-            model._generate_thumb(0)
-
-        self.assertNotEqual(model._gen, old_generation)
-        self.assertIsNone(model.thumbnails[0])
-        self.assertEqual(_pixmap_rgb(model.thumbnails[1]), (31, 41, 51))
+            pool.tasks[-1].run()
+        self.assertEqual(_pixmap_rgb(model.thumbnails[0]), (70, 80, 90))
+        self.assertEqual(model._cache[application.norm_vpath(path)][0], ("new signature",))
 
     def test_running_task_for_removed_path_is_discarded_after_reset(
         self,
@@ -945,7 +1001,7 @@ class ThumbnailResultGenerationTests(_ThumbnailTestCase):
             model._generate_thumb(0)
 
         self.assertEqual(model.thumbnails, [None])
-        self.assertIn(application.norm_vpath(old_path), model._cache)
+        self.assertNotIn(application.norm_vpath(old_path), model._cache)
 
     def test_directory_overlay_requires_exact_generation_row_and_path(
         self,
