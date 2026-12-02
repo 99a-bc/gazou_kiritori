@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest import mock
@@ -20,12 +21,13 @@ try:
 except ModuleNotFoundError:
     from helpers import temporary_directory  # type: ignore[no-redef]
 
-from PIL import Image, PngImagePlugin
+from PIL import Image, ImageDraw, PngImagePlugin
 from PyQt6 import QtCore
 
 
 TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 SAVE_METHODS = (
+    "_set_editable_image",
     "_ensure_jpeg_compatible",
     "_get_image_source_dir",
     "_output_name_from_image_path",
@@ -450,6 +452,9 @@ class SaveDestinationCharacterizationTests(unittest.TestCase):
 
 
 class FullImageSaveCharacterizationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(mock.patch.object(application, "_IMG_CACHE", OrderedDict()))
+
     def test_unmodified_full_jpeg_is_copied_byte_for_byte_and_reopens(self) -> None:
         with temporary_directory(prefix="gazou-kiritori-full-copy-") as root:
             source = root / "source" / "photo.jpg"
@@ -466,6 +471,8 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
                 current = loaded.copy()
             try:
                 subject = _save_subject(current, source, output, (0, 0, 6, 4))
+                subject._set_editable_image(str(source))
+                self.addCleanup(subject.image.close)
                 ok, saved = subject.save_cropped(None)
                 self.assertTrue(ok, saved)
                 self.assertEqual(Path(saved).read_bytes(), source.read_bytes())
@@ -477,8 +484,8 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
             finally:
                 current.close()
 
-    def test_transformed_full_jpeg_currently_copies_original_file(self) -> None:
-        """Record that current transformed pixels are ignored by full-copy save."""
+    def test_transformed_full_jpeg_preserves_the_current_orientation(self) -> None:
+        """The prior full-copy branch returned the original 5 by 3 JPEG."""
         with temporary_directory(prefix="gazou-kiritori-full-transformed-") as root:
             source = root / "source" / "rotated.jpg"
             output = root / "output"
@@ -501,18 +508,17 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
                 ok, saved = subject.save_cropped(None)
 
                 self.assertTrue(ok, saved)
-                self.assertEqual(Path(saved).read_bytes(), source.read_bytes())
+                self.assertNotEqual(Path(saved).read_bytes(), source.read_bytes())
                 with Image.open(saved) as reopened:
                     reopened.load()
-                    self.assertEqual(reopened.size, (5, 3))
-                    self.assertNotEqual(reopened.size, current.size)
+                    self.assertEqual(reopened.size, current.size)
             finally:
                 current.close()
 
-    def test_transformed_full_overwrite_same_source_reports_success_unchanged(
+    def test_transformed_full_overwrite_same_source_updates_the_file(
         self,
     ) -> None:
-        """Record the no-write branch when full-copy output is the source path."""
+        """The prior same-file branch reported success with the original bytes."""
         with temporary_directory(prefix="gazou-kiritori-full-overwrite-") as root:
             source = root / "photo.jpg"
             original = _pattern_image((5, 3))
@@ -540,10 +546,141 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
 
                 self.assertTrue(ok, saved)
                 self.assertEqual(Path(saved), source)
-                self.assertEqual(source.read_bytes(), original_bytes)
+                self.assertNotEqual(source.read_bytes(), original_bytes)
+                with Image.open(source) as reopened:
+                    self.assertEqual(reopened.size, current.size)
                 self.assertEqual(reopened_paths, [str(source)])
             finally:
                 current.close()
+
+    @staticmethod
+    def _write_oriented_source(path, *, orientation=1):
+        with Image.new("RGB", (64, 40), "#211fca") as image:
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((0, 0, 31, 19), fill="#da3228")
+            draw.rectangle((32, 0, 63, 19), fill="#38b144")
+            draw.rectangle((0, 20, 31, 39), fill="#deb626")
+            if orientation != 1:
+                exif = image.getexif()
+                exif[274] = orientation
+                image.save(path, exif=exif)
+            else:
+                image.save(path, quality=88)
+
+    def _editable_subject(self, source, output, *, overwrite=False):
+        subject = _save_subject(None, source, output, None, overwrite=overwrite)
+        subject._set_editable_image(str(source))
+        self.addCleanup(subject.image.close)
+        subject._crop_rect_img = QtCore.QRect(0, 0, *subject.image.size)
+        return subject
+
+    def _assert_current_orientation(self, path, expected):
+        with Image.open(path) as actual:
+            self.assertEqual(actual.size, expected.size)
+            width, height = expected.size
+            for x in (width // 4, 3 * width // 4):
+                for y in (height // 4, 3 * height // 4):
+                    delta = max(abs(a - b) for a, b in zip(
+                        actual.getpixel((x, y)), expected.getpixel((x, y)),
+                    ))
+                    self.assertLessEqual(delta, 24)
+
+    def test_jpeg_and_webp_transform_matrix_saves_current_pixels(self) -> None:
+        operations = Image.Transpose
+        transforms = (
+            (operations.FLIP_LEFT_RIGHT,), (operations.FLIP_TOP_BOTTOM,),
+            (operations.ROTATE_90,), (operations.ROTATE_270,),
+            (operations.ROTATE_90, operations.FLIP_LEFT_RIGHT),
+        )
+        with temporary_directory() as root:
+            for ext in (".jpg", ".webp"):
+                for index, transform in enumerate(transforms):
+                    for target in ("sequence", "elsewhere", "source"):
+                        with self.subTest(ext=ext, transform=transform, target=target):
+                            folder = root / f"{index}-{target}-{ext[1:]}"
+                            folder.mkdir()
+                            source = folder / f"original{ext}"
+                            self._write_oriented_source(source)
+                            original_bytes = source.read_bytes()
+                            destination = folder if target == "source" else folder / "output"
+                            subject = self._editable_subject(
+                                source, destination, overwrite=target != "sequence",
+                            )
+                            current = subject.image
+                            for operation in transform:
+                                current = current.transpose(operation)
+                                self.addCleanup(current.close)
+                            subject.image = current
+                            subject._crop_rect_img = QtCore.QRect(0, 0, *current.size)
+                            ok, saved = subject.save_cropped(None)
+                            self.assertTrue(ok, saved)
+                            self.assertEqual(Path(saved).parent, destination)
+                            self.assertNotEqual(Path(saved).read_bytes(), original_bytes)
+                            self._assert_current_orientation(saved, current)
+
+    def test_webp_byte_copy_is_preserved_after_reopening_from_cache(self) -> None:
+        with temporary_directory() as root:
+            source = root / "photo.webp"
+            self._write_oriented_source(source)
+            self._editable_subject(source, root / "unused")
+            subject = self._editable_subject(source, root / "out")
+            ok, saved = subject.save_cropped(None)
+            self.assertTrue(ok, saved)
+            self.assertEqual(Path(saved).read_bytes(), source.read_bytes())
+
+    def test_jpeg_loaded_with_exif_rotation_is_encoded_in_display_orientation(self) -> None:
+        with temporary_directory() as root:
+            source = root / "photo.jpg"
+            self._write_oriented_source(source, orientation=6)
+            subject = self._editable_subject(source, root / "out")
+            ok, saved = subject.save_cropped(None)
+            self.assertTrue(ok, saved)
+            self.assertNotEqual(Path(saved).read_bytes(), source.read_bytes())
+            self.assertEqual(subject.image.size, (40, 64))
+            self._assert_current_orientation(saved, subject.image)
+            with Image.open(saved) as actual:
+                self.assertEqual(actual.getexif().get(274, 1), 1)
+
+    def test_replaced_source_cannot_be_copied_or_overwritten_by_a_stale_view(self) -> None:
+        with temporary_directory() as root:
+            source = root / "photo.webp"
+            self._write_oriented_source(source)
+            subject = self._editable_subject(source, root / "out")
+            with Image.new("RGB", (64, 40), "white") as replacement:
+                replacement.save(source)
+            replacement_bytes = source.read_bytes()
+            ok, saved = subject.save_cropped(None)
+            self.assertTrue(ok, saved)
+            self._assert_current_orientation(saved, subject.image)
+            subject.save_folder = str(root)
+            subject.overwrite_mode = True
+            ok, message = subject.save_cropped(None)
+            self.assertFalse(ok)
+            self.assertIn("changed after opening", message)
+            self.assertEqual(source.read_bytes(), replacement_bytes)
+
+    def test_failed_encoding_and_replacement_leave_the_existing_image_intact(self) -> None:
+        with temporary_directory() as root:
+            source = root / "photo.jpg"
+            self._write_oriented_source(source)
+            subject = self._editable_subject(source, root, overwrite=True)
+            subject.image = subject.image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            self.addCleanup(subject.image.close)
+            original_bytes = source.read_bytes()
+
+            def partial_write(path, **_options):
+                Path(path).write_bytes(b"incomplete data")
+                raise OSError("encoding interrupted")
+
+            for target, failure in (
+                ("PIL.Image.Image.save", partial_write),
+                ("image_save.os.replace", OSError("destination is locked")),
+            ):
+                with self.subTest(target=target), mock.patch(target, side_effect=failure):
+                    ok, _message = subject.save_cropped(None)
+                    self.assertFalse(ok)
+                    self.assertEqual(source.read_bytes(), original_bytes)
+                    self.assertEqual(list(root.iterdir()), [source])
 
     def test_full_png_size_matrix_preserves_pixels(self) -> None:
         sizes = ((1, 1), (7, 2), (2, 7), (5, 3), (4, 2))

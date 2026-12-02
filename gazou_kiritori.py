@@ -10,6 +10,7 @@ import subprocess
 from threading import Lock
 from pathlib import Path
 from io import BytesIO
+from weakref import ref
 
 # ===== torch preload (MUST be before any Qt import) =====
 try:
@@ -27,6 +28,7 @@ from PyQt6.QtWidgets import QSizePolicy, QMessageBox, QDialogButtonBox
 # ===== third-party (PIL) =====
 from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
+from image_save import load_copy_source, save_full_lossy_image
 
 # ===== Background removal (optional) =====
 try:
@@ -146,10 +148,10 @@ def _cache_get(path_or_uri):
     log_debug(f"[img-cache] MISS key={key}")
     return None
 
-def _cache_put(path_or_uri, img):
+def _cache_put(path_or_uri, img, *, copy_source=None):
     key = norm_vpath(path_or_uri)
     sig = _sig_for(path_or_uri)
-    _IMG_CACHE[key] = {"sig": sig, "img": img}
+    _IMG_CACHE[key] = {"sig": sig, "img": img, "copy_source": copy_source}
     _IMG_CACHE.move_to_end(key)
     # ★ 追加：格納ログ & 現在サイズ
     log_debug(f"[img-cache] PUT  key={key}  size={len(_IMG_CACHE)}/{_IMG_CACHE_MAX}")
@@ -159,6 +161,16 @@ def _cache_put(path_or_uri, img):
 
 def is_image_name(name: str) -> bool:
     return _ext(name) in IMAGE_EXTS
+
+
+def _load_editable_image(path):
+    image = _cache_get(path)
+    if image is not None:
+        return image, _IMG_CACHE[norm_vpath(path)].get("copy_source")
+    captured = None if is_zip_uri(path) else load_copy_source(path)
+    image, copy_source = captured if captured is not None else (open_image_any(path), None)
+    _cache_put(path, image, copy_source=copy_source)
+    return image, copy_source
 
 def _register_mem_zip(parent_zip_path: str, inner_name: str) -> str:
     """
@@ -8907,8 +8919,7 @@ class CropperApp(QtWidgets.QMainWindow):
                     hit = _cache_get(p)
                     if hit is None:
                         try:
-                            im = open_image_any(p) # ← 実際に開いて
-                            _cache_put(p, im)      # ← LRU へ
+                            _load_editable_image(p)
                             log_debug(f"[img-cache] PREFETCH {p}")
                         except Exception as e:
                             log_debug(f"[img-cache] prefetch skip: {p}: {e}")
@@ -9775,16 +9786,7 @@ class CropperApp(QtWidgets.QMainWindow):
         # ② ファイルが存在する通常ルート
         # =========================================================
         try:
-            im = _cache_get(file_path)
-            if im is None:
-                # ★ 初回は実際に開く（zip:// は open_image_any がメモリ展開）
-                im = open_image_any(file_path)
-                # ★ キャッシュに保管（以後は再デコード不要）
-                _cache_put(file_path, im)
-
-            # 従来どおり表示用に RGBA 化して保持
-            img = im.convert("RGBA") if im.mode in ("P", "PA") else im
-            self.image = img.copy()
+            self._set_editable_image(file_path)
             self._base_pixmap_dirty = True
             self._scaled_pixmap = None
             self._scaled_key = None
@@ -13284,6 +13286,13 @@ class CropperApp(QtWidgets.QMainWindow):
             pass
         return img
 
+    def _set_editable_image(self, path):
+        image, self._copy_source = _load_editable_image(path)
+        self.image = image.convert("RGBA") if image.mode in ("P", "PA") else image.copy()
+        # Rotate/flip and background removal replace the working image. Keep
+        # its identity separate from the source bytes and from the batch recipe.
+        self._unmodified_image = ref(self.image) if self._copy_source else None
+
     def save_cropped(self, rect):
         if self.image is None:
             return False, "画像が読み込まれていません"
@@ -13396,9 +13405,23 @@ class CropperApp(QtWidgets.QMainWindow):
                     return self._ensure_jpeg_compatible(img, save_ext)
                 return img
 
+            copy_candidate = (
+                is_full_cover and save_ext in ("jpg", "jpeg", "webp") and save_ext == orig_ext
+            )
+
+            def _save_full_lossy(destination):
+                original = getattr(self, "_unmodified_image", None)
+                return save_full_lossy_image(
+                    _img_for_save(cropped),
+                    self.image_path,
+                    Path(destination),
+                    getattr(self, "_copy_source", None),
+                    original is not None and original() is self.image,
+                    **save_kw,
+                )
+
             # ========== 上書き保存モード ==========
             if getattr(self, "overwrite_mode", False):
-                import shutil
 
                 # 上書き時の出力ファイル名：
                 # 透過が発生して拡張子が変わる場合は base はそのままで拡張子だけ変える
@@ -13406,15 +13429,9 @@ class CropperApp(QtWidgets.QMainWindow):
                 dst_path = str(save_root / dst_name)
 
                 # ---- “全体覆い”かつロッシー形式かつ拡張子も同じならコピーで無劣化 ----
-                if is_full_cover and save_ext in ("jpg", "jpeg", "webp") and save_ext == orig_ext:
-                    try:
-                        if os.path.normcase(os.path.abspath(self.image_path)) != os.path.normcase(os.path.abspath(dst_path)):
-                            shutil.copy2(self.image_path, dst_path)
-                        print("上書き保存(コピーで無劣化):", dst_path)
-                    except Exception as e:
-                        print("[SAVE WARNING] copy2失敗 -> エンコード保存にフォールバック:", e)
-                        _img_for_save(cropped).save(dst_path, **save_kw)
-                        print("上書き保存(エンコード):", dst_path)
+                if copy_candidate:
+                    copied = _save_full_lossy(dst_path)
+                    print("上書き保存(コピーで無劣化):" if copied else "上書き保存(エンコード):", dst_path)
                 else:
                     _img_for_save(cropped).save(dst_path, **save_kw)
                     print("上書き保存:", dst_path)
@@ -13535,15 +13552,9 @@ class CropperApp(QtWidgets.QMainWindow):
             candidate = str(candidate)
 
             # “全体覆い”かつ ロッシー形式で拡張子も同じなら コピーで無劣化
-            if is_full_cover and save_ext in ("jpg", "jpeg", "webp") and save_ext == orig_ext:
-                try:
-                    import shutil
-                    shutil.copy2(self.image_path, candidate)
-                    print("保存(コピーで無劣化):", candidate)
-                except Exception as e:
-                    print("[SAVE WARNING] copy2失敗 -> エンコード保存にフォールバック:", e)
-                    _img_for_save(cropped).save(candidate, **save_kw)
-                    print("保存(エンコード):", candidate)
+            if copy_candidate:
+                copied = _save_full_lossy(candidate)
+                print("保存(コピーで無劣化):" if copied else "保存(エンコード):", candidate)
             else:
                 _img_for_save(cropped).save(candidate, **save_kw)
                 print("保存:", candidate)
