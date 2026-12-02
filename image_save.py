@@ -16,6 +16,8 @@ from PIL import Image, ImageOps
 
 
 _COPY_FORMATS = {".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
+_BATCH_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
+_SINGLE_SUFFIXES = _BATCH_SUFFIXES | {".gif"}
 # Keep the compressed snapshot bounded. Larger images use the ordinary loader
 # and are encoded when saved because their source bytes were not captured.
 _MAX_SOURCE_SNAPSHOT = 16 * 1024 * 1024
@@ -25,6 +27,83 @@ _MAX_SOURCE_SNAPSHOT = 16 * 1024 * 1024
 class CopySource:
     digest: bytes
     eligible: bool
+
+
+@dataclass(frozen=True)
+class SingleImageEncoding:
+    base: str
+    original_suffix: str
+    suffix: str
+    options: dict
+
+    @property
+    def allows_lossless_copy(self) -> bool:
+        return self.suffix == self.original_suffix and self.suffix in _COPY_FORMATS
+
+    def path(self, directory: Path, *, overwrite: bool) -> Path:
+        if overwrite:
+            return directory / f"{self.base}{self.suffix}"
+        for index in range(1, 1000):
+            candidate = directory / f"{self.base}_cropped_{index:03d}{self.suffix}"
+            if not candidate.exists():
+                return candidate
+        raise RuntimeError("保存先に連番の空きがありません (001-999).")
+
+
+def single_image_encoding(
+    output_name: str, source: Image.Image, cropped: Image.Image, alpha_format: str,
+) -> SingleImageEncoding:
+    base, original_suffix = os.path.splitext(output_name)
+    original_suffix = original_suffix.lower()
+    suffix = original_suffix if original_suffix in _SINGLE_SUFFIXES else ".png"
+    try:
+        has_alpha = "A" in cropped.getbands() or (
+            cropped.mode == "P" and "transparency" in (cropped.info or {})
+        )
+    except Exception:
+        has_alpha = False
+
+    if has_alpha:
+        preference = str(alpha_format).lower()
+        suffix = "." + preference if preference in ("png", "webp") else ".png"
+
+    options = {}
+    if suffix in (".jpg", ".jpeg"):
+        options.update(quality=95, subsampling=0, optimize=True)
+    elif suffix == ".webp":
+        if has_alpha:
+            options.update(lossless=True, quality=100, method=6)
+        else:
+            options.update(quality=90, method=4)
+    elif suffix == ".png":
+        options["compress_level"] = 6
+
+    try:
+        info = getattr(source, "info", None) or {}
+    except Exception:
+        info = {}
+    for key in ("exif", "icc_profile"):
+        if info.get(key):
+            options[key] = info[key]
+    return SingleImageEncoding(base, original_suffix, suffix, options)
+
+
+def batch_output_path(directory: Path, output_name: str, *, overwrite: bool) -> Path:
+    base, suffix = os.path.splitext(output_name)
+    suffix = suffix.lower()
+    if suffix not in _BATCH_SUFFIXES:
+        suffix = ".png"
+    if overwrite:
+        return directory / f"{base}{suffix}"
+
+    candidate = directory / f"{base}_cropped{suffix}"
+    if not candidate.exists():
+        return candidate
+    for index in range(2, 10000):
+        candidate = directory / f"{base}_cropped_{index:03d}{suffix}"
+        if not candidate.exists():
+            return candidate
+    return candidate
 
 
 def load_copy_source(path: str) -> tuple[Image.Image, CopySource] | None:

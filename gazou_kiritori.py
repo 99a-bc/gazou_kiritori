@@ -29,7 +29,10 @@ from PyQt6.QtWidgets import QSizePolicy, QMessageBox, QDialogButtonBox
 # ===== third-party (PIL) =====
 from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
-from image_save import load_copy_source, save_encoded_image, save_full_lossy_image
+from image_save import (
+    batch_output_path, load_copy_source, save_encoded_image,
+    save_full_lossy_image, single_image_encoding,
+)
 from app_settings import StartupSettings
 from crop_geometry import CropBox, ViewTransform
 
@@ -13375,52 +13378,12 @@ class CropperApp(QtWidgets.QMainWindow):
             save_root = save_root.expanduser()
             save_root.mkdir(parents=True, exist_ok=True)
 
-            # 既存画像パスから「出力に使うファイル名だけ」を決定
-            output_name = self._output_name_from_image_path()
-            base, ext0 = os.path.splitext(output_name)
-            orig_ext = ext0.lower().lstrip(".")
-            save_ext = orig_ext if orig_ext in ("jpg","jpeg","png","bmp","gif","tif","tiff","webp") else "png"
-
-            # ===== 透過があるか？（Pモード transparency も拾う）=====
-            try:
-                has_alpha = ("A" in cropped.getbands()) or (cropped.mode == "P" and "transparency" in (cropped.info or {}))
-            except Exception:
-                has_alpha = False
-
-            # ★透過がある時だけ、ユーザー設定（png/webp）に強制
-            if has_alpha:
-                pref = str(getattr(self, "alpha_output_format", "png")).lower()
-                if pref not in ("png", "webp"):
-                    pref = "png"
-                save_ext = pref
-
-            # ===== メタデータ（EXIF/ICC）を拾う =====
-            src_info = {}
-            try:
-                if hasattr(self.image, "info"):
-                    src_info = self.image.info or {}
-            except Exception:
-                pass
-            exif = src_info.get("exif")
-            icc  = src_info.get("icc_profile")
-
-            # ===== 形式別の保存キーワード（save_ext確定後に作る）=====
-            save_kw = {}
-            if save_ext in ("jpg", "jpeg"):
-                save_kw.update(dict(quality=95, subsampling=0, optimize=True))
-            elif save_ext == "webp":
-                # αがあるときは劣化しやすいので、まずはlossless寄りを推奨
-                if has_alpha:
-                    save_kw.update(dict(lossless=True, quality=100, method=6))
-                else:
-                    save_kw.update(dict(quality=90, method=4))
-            elif save_ext == "png":
-                save_kw.update(dict(compress_level=6))
-
-            if exif:
-                save_kw["exif"] = exif
-            if icc:
-                save_kw["icc_profile"] = icc
+            encoding = single_image_encoding(
+                self._output_name_from_image_path(), self.image, cropped,
+                getattr(self, "alpha_output_format", "png"),
+            )
+            save_ext = encoding.suffix[1:]
+            save_kw = encoding.options
 
             # save対象（jpgのときだけ互換化）
             def _img_for_save(img):
@@ -13428,9 +13391,7 @@ class CropperApp(QtWidgets.QMainWindow):
                     return self._ensure_jpeg_compatible(img, save_ext)
                 return img
 
-            copy_candidate = (
-                is_full_cover and save_ext in ("jpg", "jpeg", "webp") and save_ext == orig_ext
-            )
+            copy_candidate = is_full_cover and encoding.allows_lossless_copy
 
             def _save_full_lossy(destination):
                 original = getattr(self, "_unmodified_image", None)
@@ -13447,10 +13408,7 @@ class CropperApp(QtWidgets.QMainWindow):
             # ========== 上書き保存モード ==========
             if getattr(self, "overwrite_mode", False):
 
-                # 上書き時の出力ファイル名：
-                # 透過が発生して拡張子が変わる場合は base はそのままで拡張子だけ変える
-                dst_name = f"{base}.{save_ext}"
-                dst_path = str(save_root / dst_name)
+                dst_path = str(encoding.path(save_root, overwrite=True))
 
                 # ---- “全体覆い”かつロッシー形式かつ拡張子も同じならコピーで無劣化 ----
                 if copy_candidate:
@@ -13549,19 +13507,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 return True, saved_path
 
             # ========== 通常（連番保存） ==========
-            # 連番を探す
-            i = 1
-            candidate = None
-            while i < 1000:
-                name = f"{base}_cropped_{i:03d}.{save_ext}"
-                candidate = save_root / name
-                if not candidate.exists():
-                    break
-                i += 1
-            if i >= 1000:
-                raise RuntimeError("保存先に連番の空きがありません (001-999).")
-
-            candidate = str(candidate)
+            candidate = str(encoding.path(save_root, overwrite=False))
 
             # “全体覆い”かつ ロッシー形式で拡張子も同じなら コピーで無劣化
             if copy_candidate:
@@ -14062,31 +14008,10 @@ class CropperApp(QtWidgets.QMainWindow):
         - 上書きモード ON  : 同名
         - 上書きモード OFF : name_cropped.png, name_cropped_002.png ... の連番
         """
-        name = vfs_display_name(src_path, is_dir=False)
-        base, ext = os.path.splitext(name)
-        ext = ext.lower()
-
-        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"):
-            ext = ".png"
-
-        overwrite = getattr(self, "overwrite_mode", False)
-
-        if overwrite:
-            return save_root / f"{base}{ext}"
-
-        # 連番: xxx_cropped.png, xxx_cropped_002.png ...
-        idx = 1
-        while True:
-            if idx == 1:
-                cand = save_root / f"{base}_cropped{ext}"
-            else:
-                cand = save_root / f"{base}_cropped_{idx:03d}{ext}"
-            if not cand.exists():
-                return cand
-            idx += 1
-            if idx > 9999:
-                # さすがに異常なので最後の名前を返して諦める
-                return cand
+        return batch_output_path(
+            save_root, vfs_display_name(src_path, is_dir=False),
+            overwrite=getattr(self, "overwrite_mode", False),
+        )
 
     def on_crop_rect_moved(self, rect):
         self._crop_rect = rect

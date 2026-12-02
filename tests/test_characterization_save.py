@@ -118,6 +118,20 @@ def _assert_same_pixels(
 
 
 class OutputNamingCharacterizationTests(unittest.TestCase):
+    def test_batch_keeps_legacy_basename_collisions_across_inner_directories(self):
+        with temporary_directory() as root:
+            archive = root / "shared.zip"
+            first = application.make_zip_uri(str(archive), "first/same.png")
+            second = application.make_zip_uri(str(archive), "second/same.png")
+            subject = _bind_save_methods(SimpleNamespace(overwrite_mode=True))
+            self.assertEqual(subject._build_batch_output_path(root, first), root / "same.png")
+            self.assertEqual(subject._build_batch_output_path(root, second), root / "same.png")
+            subject.overwrite_mode = False
+            output = subject._build_batch_output_path(root, first)
+            self.assertEqual(output.name, "same_cropped.png")
+            output.touch()
+            self.assertEqual(subject._build_batch_output_path(root, second).name, "same_cropped_002.png")
+
     def test_single_output_name_preserves_physical_basename_edge_cases(self) -> None:
         cases = (
             ("photo.png", "photo.png"),
