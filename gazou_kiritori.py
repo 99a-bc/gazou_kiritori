@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import QSizePolicy, QMessageBox, QDialogButtonBox
 # ===== third-party (PIL) =====
 from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
-from image_save import load_copy_source, save_full_lossy_image
+from image_save import load_copy_source, save_encoded_image, save_full_lossy_image
 
 # ===== Background removal (optional) =====
 try:
@@ -13445,6 +13445,7 @@ class CropperApp(QtWidgets.QMainWindow):
                     Path(destination),
                     getattr(self, "_copy_source", None),
                     original is not None and original() is self.image,
+                    overwrite=getattr(self, "overwrite_mode", False),
                     **save_kw,
                 )
 
@@ -13461,7 +13462,9 @@ class CropperApp(QtWidgets.QMainWindow):
                     copied = _save_full_lossy(dst_path)
                     print("上書き保存(コピーで無劣化):" if copied else "上書き保存(エンコード):", dst_path)
                 else:
-                    _img_for_save(cropped).save(dst_path, **save_kw)
+                    save_encoded_image(
+                        _img_for_save(cropped), Path(dst_path), overwrite=True, **save_kw,
+                    )
                     print("上書き保存:", dst_path)
 
                 # mtime を確実に動かす（低粒度FS対策）
@@ -13570,7 +13573,9 @@ class CropperApp(QtWidgets.QMainWindow):
                 copied = _save_full_lossy(candidate)
                 print("保存(コピーで無劣化):" if copied else "保存(エンコード):", candidate)
             else:
-                _img_for_save(cropped).save(candidate, **save_kw)
+                save_encoded_image(
+                    _img_for_save(cropped), Path(candidate), overwrite=False, **save_kw,
+                )
                 print("保存:", candidate)
 
             saved_path = candidate
@@ -13957,7 +13962,7 @@ class CropperApp(QtWidgets.QMainWindow):
                     save_kwargs["quality"] = 95
                     save_kwargs["subsampling"] = 0
 
-                cropped.save(str(dst_path), **save_kwargs)
+                save_encoded_image(cropped, dst_path, overwrite=overwrite, **save_kwargs)
                 processed += 1
                 _log("[BATCH] saved OK", str(dst_path))
 

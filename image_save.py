@@ -1,4 +1,4 @@
-"""Source tracking and safe publication for full-image JPEG/WebP saves."""
+"""Source tracking and staged publication of encoded images."""
 
 from __future__ import annotations
 
@@ -94,11 +94,13 @@ def _temporary_output(destination: Path):
 def _publish(temporary: Path, destination: Path, version: tuple[int, ...] | None) -> None:
     if _destination_version(destination) != version:
         raise OSError(f"The output file changed during save: {destination}")
-    if version is None and os.name == "nt":
+    if version is not None:
+        temporary.replace(destination)
+    elif os.name == "nt":
         # Windows rename refuses to replace a file created by a competing save.
         temporary.rename(destination)
     else:
-        temporary.replace(destination)
+        os.link(temporary, destination)
 
 
 def _encode(
@@ -109,18 +111,52 @@ def _encode(
         _publish(temporary, destination, version)
 
 
+def save_encoded_image(
+    image: Image.Image, destination: Path, *, overwrite: bool, **save_options,
+) -> None:
+    """Stage encoding, preserving the existing file object on ordinary overwrite."""
+    if not overwrite:
+        _encode(image, destination, None, save_options)
+        return
+
+    try:
+        with destination.open("rb") as existing:
+            before = os.fstat(existing.fileno())
+    except FileNotFoundError:
+        _encode(image, destination, None, save_options)
+        return
+
+    with _temporary_output(destination) as temporary:
+        image.save(temporary, **save_options)
+        # The established overwrite updates the existing file object. Stage the
+        # encoder output first, then check the open handle before modifying it.
+        with temporary.open("rb") as encoded, destination.open("r+b") as output:
+            after = os.fstat(output.fileno())
+            if (
+                not os.path.samestat(before, after)
+                or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_ctime_ns != after.st_ctime_ns
+            ):
+                raise OSError(f"The output file changed during save: {destination}")
+            shutil.copyfileobj(encoded, output)
+            output.truncate()
+
+
 def save_full_lossy_image(
     image: Image.Image,
     source_path: str,
     destination: Path,
     copy_source: CopySource | None,
     image_unchanged: bool,
+    *,
+    overwrite: bool = True,
     **save_options,
 ) -> bool:
     """Save the rendered image or publish a verified byte-for-byte source copy."""
     if copy_source is not None:
         source = Path(source_path)
-        same_file = _same_file(source, destination)
+        same_file = overwrite and _same_file(source, destination)
         if same_file:
             can_reuse = image_unchanged and copy_source.eligible
             version = None if can_reuse else _destination_version(destination)
@@ -131,7 +167,7 @@ def save_full_lossy_image(
             _encode(image, destination, version, save_options)
             return False
         elif image_unchanged and copy_source.eligible:
-            version = _destination_version(destination)
+            version = _destination_version(destination) if overwrite else None
             with _temporary_output(destination) as temporary:
                 try:
                     shutil.copy2(source, temporary)
@@ -141,5 +177,6 @@ def save_full_lossy_image(
                 if matches:
                     _publish(temporary, destination, version)
                     return True
-    _encode(image, destination, _destination_version(destination), save_options)
+    version = _destination_version(destination) if overwrite else None
+    _encode(image, destination, version, save_options)
     return False

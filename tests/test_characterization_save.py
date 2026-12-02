@@ -1150,6 +1150,57 @@ class SaveCollisionAndFailureCharacterizationTests(unittest.TestCase):
             finally:
                 image.close()
 
+    def test_partial_png_encoder_failure_cleans_staging_and_keeps_existing_file(self) -> None:
+        for overwrite in (True, False):
+            with (
+                self.subTest(overwrite=overwrite),
+                temporary_directory(prefix="gazou-kiritori-staged-failure-") as root,
+                _pattern_image((7, 5)) as image,
+            ):
+                source = root / "photo.png"
+                image.save(source)
+                original = source.read_bytes()
+                subject = _save_subject(image, source, None, (1, 1, 3, 2), overwrite=overwrite)
+
+                def fail_after_encoding_started(path, **_options):
+                    Path(path).write_bytes(b"incomplete PNG")
+                    raise OSError("encoder failed after writing")
+
+                with mock.patch.object(Image.Image, "save", side_effect=fail_after_encoding_started):
+                    ok, message = subject.save_cropped(None)
+                self.assertFalse(ok)
+                self.assertIn("encoder failed after writing", message)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(list(root.iterdir()), [source])
+
+    def test_new_output_already_claimed_by_another_writer_survives(self) -> None:
+        with temporary_directory() as root, _pattern_image((7, 5)) as image:
+            destination = root / "photo.png"
+            encode = Image.Image.save
+
+            def claim_destination(selected, path, **options):
+                encode(selected, path, **options)
+                destination.write_bytes(b"another writer")
+
+            with mock.patch.object(Image.Image, "save", autospec=True, side_effect=claim_destination):
+                with self.assertRaises(OSError):
+                    application.save_encoded_image(image, destination, overwrite=False)
+            self.assertEqual(destination.read_bytes(), b"another writer")
+            self.assertEqual(list(root.iterdir()), [destination])
+
+    def test_existing_png_save_preserves_the_file_object_and_truncates_output(self) -> None:
+        with temporary_directory() as root, _pattern_image((20, 15)) as image:
+            destination = root / "existing.png"
+            image.save(destination)
+            before = destination.stat()
+            with image.crop((1, 1, 4, 3)) as expected:
+                application.save_encoded_image(expected, destination, overwrite=True)
+                _assert_same_pixels(self, destination, expected, expected_format="PNG")
+            after = destination.stat()
+            self.assertTrue(os.path.samestat(before, after))
+            self.assertLess(after.st_size, before.st_size)
+            self.assertEqual(list(root.iterdir()), [destination])
+
     def test_save_root_that_is_a_file_returns_failure_without_overwriting_it(
         self,
     ) -> None:
