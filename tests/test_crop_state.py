@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import gazou_kiritori as application
 from PIL import Image
-from PyQt6.QtCore import QRect
+from PyQt6.QtCore import QPoint, QRect
 
 from crop_geometry import CropBox
 from crop_state import CropState
@@ -113,6 +113,42 @@ class CropStateTests(unittest.TestCase):
                 window.unfix_fixed_mode()
                 self.assertEqual(window._crop_state.snapshot.draft, fixed)
                 self.assertEqual(window._crop_state.snapshot.selection_for_save(), fixed)
+            finally:
+                window.close()
+
+    def test_adjustment_updates_size_and_visible_panel_before_selection_and_preview(self):
+        app = get_qapplication()
+        with temporary_directory() as root:
+            with patch.object(application, "__file__", str(root / "gazou_kiritori.py")):
+                window = application.CropperApp()
+            try:
+                label = window.label
+                label.fixedSelectionMade.disconnect(window.on_fixed_crop_move)
+                events = []
+                rect = QRect(2, 3, 5, 4)
+                label.fixed_crop_mode = True
+                label.fixed_crop_rect_img = rect
+                label.fixedSelectionMade.connect(
+                    lambda _r, _p: events.append(("selection", label.fixed_crop_size)),
+                )
+                with (
+                    patch.object(window, "update_crop_size_label",
+                                 side_effect=lambda r, **_: events.append(("size", r))),
+                    patch.object(window, "show_action_panel",
+                                 side_effect=lambda _r, fixed: events.append(("panel", fixed))),
+                    patch.object(window, "safe_update_preview",
+                                 side_effect=lambda r: events.append(("preview", r))),
+                ):
+                    label._finalize_adjust_interaction(QPoint(7, 7))
+                    self.assertEqual(events, [("size", rect), ("panel", True), ("selection", (5, 4))])
+                    app.processEvents()
+                    self.assertEqual(events[-1], ("preview", rect))
+                    self.assertEqual(label.fixed_crop_rect_img_base, rect)
+                    window._panel_hidden_by_user = True
+                    events.clear()
+                    label._finalize_adjust_interaction(QPoint(7, 7))
+                    app.processEvents()
+                    self.assertEqual(events, [("size", rect), ("selection", (5, 4)), ("preview", rect)])
             finally:
                 window.close()
 

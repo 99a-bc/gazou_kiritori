@@ -519,6 +519,12 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
     def test_finalize_synchronizes_croplabel_and_cropperapp_rect_copies(
         self,
     ) -> None:
+        def receive_adjustment(_label_rect, _fixed):
+            self.mainwin._crop_rect_img = application.image_qrect(
+                self.label._crop_state.snapshot.confirmed,
+            )
+
+        self.label.adjustmentFinished.connect(receive_adjustment)
         free_rect = QtCore.QRect(2, 1, 5, 4)
         self.label.drag_rect_img = QtCore.QRect(free_rect)
         self.label._finalize_adjust_interaction(QtCore.QPoint(7, 5))

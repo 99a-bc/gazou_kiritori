@@ -39,6 +39,12 @@ class CropState:
         else:
             self.update(confirmed=box, draft=box)
 
+    def confirm_adjustment(self, box: CropBox, *, fixed: bool) -> None:
+        if fixed:
+            self.update(confirmed=box, carry=box)
+        else:
+            self.update(confirmed=box)
+
     def transform_current(self, operation: CropTransform, image_size: tuple[int, int]) -> None:
         """Transform the current selection while preserving the next-image reference."""
         fixed = self.snapshot.fixed

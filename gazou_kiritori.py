@@ -2874,6 +2874,7 @@ class CropLabel(QtWidgets.QLabel):
     selectionMade = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
     fixedSelectionMade = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
     movedRect = QtCore.pyqtSignal(QtCore.QRect)
+    adjustmentFinished = QtCore.pyqtSignal(QtCore.QRect, bool)
 
     drag_rect_img = CropRectProjection("draft")
     fixed_crop_rect_img = CropRectProjection("fixed")
@@ -3741,25 +3742,7 @@ class CropLabel(QtWidgets.QLabel):
             self.update()
             return
 
-        # ★ 手動で確定した固定矩形は「基準矩形」としても更新する
-        if is_fixed:
-            self.fixed_crop_rect_img_base = QtCore.QRect(rect_img)
-
-        # 3) _crop_rect_img を更新（プレビューが古くならないように先に反映）
-        try:
-            self.mainwin._crop_rect_img = QtCore.QRect(rect_img)
-        except Exception:
-            pass
-
-        if hasattr(self.mainwin, "update_crop_size_label"):
-            self.mainwin.update_crop_size_label(self.mainwin._crop_rect_img, img_space=True)
-        if hasattr(self.mainwin, "safe_update_preview"):
-            QtCore.QTimer.singleShot(
-                0,
-                lambda: self.mainwin.safe_update_preview(self.mainwin._crop_rect_img)
-            )
-        elif hasattr(self.mainwin, "_schedule_preview"):
-            self.mainwin._schedule_preview(self.mainwin._crop_rect_img)
+        self._crop_state.confirm_adjustment(image_box(rect_img), fixed=is_fixed)
 
         # 4) ラベル座標に変換（信号はラベル矩形で投げる実装に合わせる）
         x1, y1 = self.image_to_label_coords(rect_img.left(),  rect_img.top())
@@ -3770,30 +3753,7 @@ class CropLabel(QtWidgets.QLabel):
             abs(y2 - y1) + 1
         )
 
-        # --- ここから下を修正ポイントとして差し替え ---
-
-        # MainWindow と「ユーザーが中ボタンでパネルを隠したかどうか」のフラグ
-        mw = getattr(self, "mainwin", None) or self.window()
-        panel_hidden = bool(getattr(mw, "_panel_hidden_by_user", False)) if mw is not None else False
-
-        # 5) パネル再表示（ユーザーが「今はいらない」と言っているときは出さない）
-        if mw is not None and hasattr(mw, "show_action_panel") and not panel_hidden:
-            mw.show_action_panel(r_lbl, is_fixed)
-
-        # 5.5) Nudge オーバーレイがあれば、ActionPanel の少し上に寄せ直して前面へ
-        if mw is not None:
-            ov = getattr(mw, "_nudge_overlay", None)
-            # ★調整モードONかつ可視のとき、かつ「ユーザーが隠していない」場合だけ触る
-            if ov and ov.isVisible() and bool(getattr(mw, "_adjust_mode", False)) and not panel_hidden:
-                gap = getattr(mw, "nudge_gap_px", 4)
-                try:
-                    QtCore.QTimer.singleShot(
-                        0,
-                        lambda o=ov, g=gap: mw._position_nudge_overlay_above_action(o, g)
-                    )
-                    ov.raise_()
-                except Exception:
-                    pass
+        self.adjustmentFinished.emit(r_lbl, is_fixed)
 
         # ★ 5.9) （新）固定枠サイズを確定値に同期して保存
         if is_fixed:
@@ -7043,6 +7003,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self.label.selectionMade.connect(self.on_crop)
         self.label.fixedSelectionMade.connect(self.on_fixed_crop_move)
         self.label.movedRect.connect(self.on_crop_rect_moved)
+        self.label.adjustmentFinished.connect(self._on_label_adjustment_finished)
 
         # 制約メニュー（シンプル：32 / 64 だけ）
         constraint_menu = menubar.addMenu("スナップ単位")
@@ -12353,6 +12314,25 @@ class CropperApp(QtWidgets.QMainWindow):
         if getattr(self, "_crop_rect_img", None):
             self.update_crop_size_label(self._crop_rect_img, img_space=True)
             QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
+
+    def _on_label_adjustment_finished(self, label_rect: QtCore.QRect, is_fixed: bool) -> None:
+        self.update_crop_size_label(self._crop_rect_img, img_space=True)
+        QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
+        if self._panel_hidden_by_user:
+            return
+
+        self.show_action_panel(label_rect, is_fixed)
+        overlay = getattr(self, "_nudge_overlay", None)
+        if overlay and overlay.isVisible() and self._adjust_mode:
+            gap = getattr(self, "nudge_gap_px", 4)
+            try:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._position_nudge_overlay_above_action(overlay, gap),
+                )
+                overlay.raise_()
+            except Exception:
+                pass
 
     def on_crop(self, rect, mouse_pos):
         # ★ 新しい通常矩形が確定したので、パネル追従フラグを必ずリセット
