@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 
-from crop_geometry import CropBox
+from crop_geometry import CropBox, CropTransform
 
 
 @dataclass(frozen=True)
@@ -29,3 +29,20 @@ class CropState:
     def update(self, **changes) -> None:
         """Publish one transition without mutating previous snapshots."""
         self._snapshot = replace(self._snapshot, **changes)
+
+    def transform_current(self, operation: CropTransform, image_size: tuple[int, int]) -> None:
+        """Transform the current selection while preserving the next-image reference."""
+        fixed = self.snapshot.fixed
+        if fixed is not None:
+            fixed = fixed.transformed(operation, image_size)
+        if fixed is not None:
+            self.update(fixed=fixed, draft=None, confirmed=fixed)
+            return
+
+        draft = self.snapshot.draft
+        if draft is not None:
+            draft = draft.transformed(operation, image_size)
+        confirmed = draft
+        if confirmed is None and self.snapshot.confirmed is not None:
+            confirmed = self.snapshot.confirmed.transformed(operation, image_size)
+        self.update(fixed=None, draft=draft, confirmed=confirmed)

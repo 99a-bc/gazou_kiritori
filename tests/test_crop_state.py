@@ -1,9 +1,11 @@
 """Characterize image-space crop state and the Qt compatibility boundary."""
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import gazou_kiritori as application
+from PIL import Image
 from PyQt6.QtCore import QRect
 
 from crop_geometry import CropBox
@@ -56,5 +58,68 @@ class CropStateTests(unittest.TestCase):
                 self.assertEqual(snapshot.selection_for_save(), CropBox(6, 5, 7, 6))
                 self.assertTrue(snapshot.fixed_mode)
                 self.assertEqual(label.drag_rect_img, QRect(-4, 2, 1, 9))
+            finally:
+                window.close()
+
+    def test_each_orientation_matches_qrect_legacy_for_positive_and_inverted_boxes(self):
+        width, height = 11, 7
+        rects = (
+            QRect(-2, -1, 8, 6), QRect(10, 6, 1, 1), QRect(5, 6, -2, -3),
+            QRect(4, 5, 0, 2), QRect(4, 5, 2, 0), QRect(0, 0, 11, 7),
+        )
+        for operation in ("flip_h", "flip_v", "rot_left_90", "rot_right_90"):
+            for rect in rects:
+                with self.subTest(operation=operation, rect=rect):
+                    if operation.startswith("rot_"):
+                        x, y, w, h = rect.normalized().getRect()
+                    else:
+                        x, y, w, h = rect.getRect()
+                    expected = None
+                    if w > 0 and h > 0:
+                        coords = {
+                            "flip_h": (width - x - w, y, w, h),
+                            "flip_v": (x, height - y - h, w, h),
+                            "rot_left_90": (y, width - x - w, h, w),
+                            "rot_right_90": (height - y - h, x, h, w),
+                        }
+                        expected = CropBox.from_size(*coords[operation])
+                    self.assertEqual(
+                        CropBox.from_size(*rect.getRect()).transformed(operation, (width, height)), expected,
+                    )
+
+    def test_original_fixed_carry_survives_orientation_and_output_matches_pixels(self):
+        get_qapplication()
+        with temporary_directory() as root:
+            with patch.object(application, "__file__", str(root / "gazou_kiritori.py")):
+                window = application.CropperApp()
+            try:
+                original = root / "photo.png"
+                with Image.new("RGB", (10, 6)) as source:
+                    source.putdata([(x * 20, y * 35, x + y) for y in range(6) for x in range(10)])
+                    source.save(original)
+                self.assertTrue(window.open_image_from_path(str(original)))
+                initial = QRect(-1, 2, 6, 3)
+                window.label.fixed_crop_mode = True
+                window.label.fixed_crop_rect_img = initial
+                window.label.fixed_crop_rect_img_base = initial
+                window._crop_rect_img = initial
+                window.on_flip_horizontal()
+                window.on_rotate_right_90()
+                expected = CropBox(1, 5, 4, 11)
+                snapshot = window._crop_state.snapshot
+                self.assertEqual(snapshot.fixed, expected)
+                self.assertEqual(snapshot.confirmed, expected)
+                self.assertEqual(snapshot.carry, CropBox(-1, 2, 5, 5))
+                ok, output_path = window.save_cropped(None)
+                self.assertTrue(ok, output_path)
+                with (
+                    Image.open(original) as source,
+                    source.transpose(Image.Transpose.FLIP_LEFT_RIGHT) as mirrored,
+                    mirrored.transpose(Image.Transpose.ROTATE_270) as rotated,
+                    rotated.crop((1, 5, 4, 10)) as expected_image,
+                    Image.open(Path(output_path)) as output,
+                ):
+                    self.assertEqual(output.size, (3, 5))
+                    self.assertEqual(output.tobytes(), expected_image.tobytes())
             finally:
                 window.close()

@@ -11528,49 +11528,7 @@ class CropperApp(QtWidgets.QMainWindow):
         
         self._record_batch_transform("flip_h")
 
-        img_w = self.image.width
-
-        # 画像座標の QRect を左右反転させるヘルパ
-        def mirror_rect(rect):
-            if rect is None:
-                return None
-            if hasattr(rect, "isNull") and rect.isNull():
-                return None
-
-            x = int(rect.left())
-            y = int(rect.top())
-            w = max(0, int(rect.width()))
-            h = max(0, int(rect.height()))
-            if w <= 0 or h <= 0:
-                return None
-
-            # 左右反転：新しい left = W - (old_left + width)
-            new_left = img_w - (x + w)
-
-            # ★ 画像内クランプはしない（はみ出しを維持）
-            return QtCore.QRect(new_left, y, w, h)
-
-        # 2) 画像座標の矩形を左右反転
-        fixed_rect = mirror_rect(getattr(self.label, "fixed_crop_rect_img", None))
-        drag_rect  = mirror_rect(getattr(self.label, "drag_rect_img", None))
-        crop_rect  = mirror_rect(getattr(self, "_crop_rect_img", None))
-
-        if fixed_rect is not None:
-            # 固定枠モードの矩形
-            self.label.fixed_crop_rect_img = QtCore.QRect(fixed_rect)
-            # ★ 基準矩形 fixed_crop_rect_img_base は更新しない
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(fixed_rect)
-        elif drag_rect is not None:
-            # 通常ドラッグの矩形
-            self.label.drag_rect_img = QtCore.QRect(drag_rect)
-            self.label.fixed_crop_rect_img = None
-            self._crop_rect_img = QtCore.QRect(drag_rect)
-        else:
-            # 念のため _crop_rect_img だけ生きているケースも反転
-            self.label.fixed_crop_rect_img = None
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(crop_rect) if crop_rect is not None else None
+        self._crop_state.transform_current("flip_h", self.image.size)
 
         # 3) ピクスマップ再生成 & 再描画
         self._base_pixmap_dirty = True
@@ -11623,49 +11581,7 @@ class CropperApp(QtWidgets.QMainWindow):
         
         self._record_batch_transform("flip_v")
 
-        img_h = self.image.height
-
-        # 画像座標の QRect を上下反転させるヘルパ
-        def flip_rect(rect):
-            if rect is None:
-                return None
-            if hasattr(rect, "isNull") and rect.isNull():
-                return None
-
-            x = int(rect.left())
-            y = int(rect.top())
-            w = max(0, int(rect.width()))
-            h = max(0, int(rect.height()))
-            if w <= 0 or h <= 0:
-                return None
-
-            # 上下反転：新しい top = H - (old_top + height)
-            new_top = img_h - (y + h)
-
-            # ★ 画像内クランプはしない（はみ出しを維持）
-            return QtCore.QRect(x, new_top, w, h)
-
-        # 2) 画像座標の矩形を上下反転
-        fixed_rect = flip_rect(getattr(self.label, "fixed_crop_rect_img", None))
-        drag_rect  = flip_rect(getattr(self.label, "drag_rect_img", None))
-        crop_rect  = flip_rect(getattr(self, "_crop_rect_img", None))
-
-        if fixed_rect is not None:
-            # 固定枠モードの矩形
-            self.label.fixed_crop_rect_img = QtCore.QRect(fixed_rect)
-            # ★ 基準矩形 fixed_crop_rect_img_base は更新しない
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(fixed_rect)
-        elif drag_rect is not None:
-            # 通常ドラッグの矩形
-            self.label.drag_rect_img = QtCore.QRect(drag_rect)
-            self.label.fixed_crop_rect_img = None
-            self._crop_rect_img = QtCore.QRect(drag_rect)
-        else:
-            # 念のため _crop_rect_img だけ生きているケースも反転
-            self.label.fixed_crop_rect_img = None
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(crop_rect) if crop_rect is not None else None
+        self._crop_state.transform_current("flip_v", self.image.size)
 
         # 3) ピクスマップ再生成 & 再描画
         self._base_pixmap_dirty = True
@@ -11731,47 +11647,7 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception:
             pass
 
-        # --- 元画像サイズ & 元の矩形を取得 ---
-        old_w, old_h = self.image.size
-
-        fixed_rect = getattr(self.label, "fixed_crop_rect_img", None)
-        drag_rect  = getattr(self.label, "drag_rect_img", None)
-        crop_rect  = getattr(self, "_crop_rect_img", None)
-
-        def rot_rect_90(rect):
-            """画像座標の QRect を90度回転させる（軸に沿ったまま）。"""
-            if rect is None:
-                return None
-            try:
-                r = QtCore.QRect(rect).normalized()
-            except Exception:
-                return None
-
-            x = int(r.x())
-            y = int(r.y())
-            w = max(0, int(r.width()))
-            h = max(0, int(r.height()))
-            if w <= 0 or h <= 0:
-                return None
-
-            if direction == "left":
-                # 反時計回り90°
-                # 新しい左上: x' = y, y' = old_w - (x + w)
-                new_left = y
-                new_top  = old_w - (x + w)
-                new_w, new_h = h, w
-            else:
-                # 時計回り90°
-                # 新しい左上: x' = old_h - (y + h), y' = x
-                new_left = old_h - (y + h)
-                new_top  = x
-                new_w, new_h = h, w
-
-            return QtCore.QRect(new_left, new_top, new_w, new_h)
-
-        new_fixed = rot_rect_90(fixed_rect)
-        new_drag  = rot_rect_90(drag_rect)
-        new_crop  = rot_rect_90(crop_rect)
+        old_size = self.image.size
 
         # --- 画像本体を回転 ---
         try:
@@ -11781,20 +11657,8 @@ class CropperApp(QtWidgets.QMainWindow):
             QtWidgets.QApplication.beep()
             return
 
-        # --- 回転後の矩形を書き戻し ---
-        if new_fixed is not None:
-            self.label.fixed_crop_rect_img = QtCore.QRect(new_fixed)
-            # ★ 基準矩形 fixed_crop_rect_img_base は更新しない
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(new_fixed)
-        elif new_drag is not None:
-            self.label.drag_rect_img = QtCore.QRect(new_drag)
-            self.label.fixed_crop_rect_img = None
-            self._crop_rect_img = QtCore.QRect(new_drag)
-        else:
-            self.label.fixed_crop_rect_img = None
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(new_crop) if new_crop is not None else None
+        operation = "rot_left_90" if direction == "left" else "rot_right_90"
+        self._crop_state.transform_current(operation, old_size)
 
         # --- ピクスマップ再生成 & 再描画 ---
         self._base_pixmap_dirty = True

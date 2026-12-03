@@ -1,6 +1,10 @@
 """Coordinate geometry shared by the Qt adapter and image-space crops."""
 
 from dataclasses import dataclass
+from typing import Literal
+
+
+CropTransform = Literal["flip_h", "flip_v", "rot_left_90", "rot_right_90"]
 
 
 @dataclass(frozen=True)
@@ -50,3 +54,22 @@ class CropBox:
 
     def as_tuple(self) -> tuple[int, int, int, int]:
         return self.left, self.top, self.right, self.bottom
+
+    def transformed(self, operation: CropTransform, image_size: tuple[int, int]) -> "CropBox | None":
+        width, height = image_size
+        left, top, right, bottom = self.as_tuple()
+        if operation in ("rot_left_90", "rot_right_90"):
+            # The rotation path normalized QRect before transforming its box.
+            left, right = sorted((left, right))
+            top, bottom = sorted((top, bottom))
+        if left >= right or top >= bottom:
+            return None
+        if operation == "flip_h":
+            return CropBox(width - right, top, width - left, bottom)
+        if operation == "flip_v":
+            return CropBox(left, height - bottom, right, height - top)
+        if operation == "rot_left_90":
+            return CropBox(top, width - right, bottom, width - left)
+        if operation == "rot_right_90":
+            return CropBox(height - bottom, left, height - top, right)
+        raise ValueError(f"Unknown crop transform: {operation}")
