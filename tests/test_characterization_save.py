@@ -15,6 +15,7 @@ from unittest import mock
 # The application deliberately preloads Torch before importing PyQt6. Import it
 # before QtCore so discovery keeps the production import order.
 import gazou_kiritori as application
+import image_save
 
 try:
     from tests.helpers import temporary_directory
@@ -522,6 +523,66 @@ class SaveDestinationCharacterizationTests(unittest.TestCase):
 class FullImageSaveCharacterizationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(mock.patch.object(application, "_IMG_CACHE", OrderedDict()))
+
+    def test_unchanged_jpeg_and_animated_webp_keep_bytes_above_snapshot_threshold(self):
+        with temporary_directory() as root:
+            jpeg = root / "sample.jpg"
+            webp = root / "animation.webp"
+            with _pattern_image((22, 16)) as first, Image.new("RGB", (22, 16), "blue") as second:
+                first.save(jpeg, quality=82)
+                first.save(webp, save_all=True, append_images=[second], duration=[55, 175], lossless=True)
+
+            for source, frames in ((jpeg, 1), (webp, 2)):
+                original = source.read_bytes()
+                with mock.patch.object(image_save, "_MAX_SOURCE_SNAPSHOT", 32):
+                    for destination, overwrite in ((root / "numbered", False), (root / "replace", True), (root, True)):
+                        with self.subTest(source=source.name, destination=destination.name, overwrite=overwrite):
+                            subject = self._editable_subject(source, destination, overwrite=overwrite)
+                            ok, written = subject.save_cropped(None)
+                            self.assertTrue(ok, written)
+                            self.assertEqual(Path(written).read_bytes(), original)
+                            with Image.open(written) as image:
+                                self.assertEqual(getattr(image, "n_frames", 1), frames)
+                self.assertEqual(source.read_bytes(), original)
+
+    def test_animated_webp_only_keeps_frames_for_unedited_full_save(self):
+        with temporary_directory() as root:
+            source = root / "animation.webp"
+            with _pattern_image((22, 16)) as first, Image.new("RGB", (22, 16), "blue") as second:
+                first.save(source, save_all=True, append_images=[second], duration=100, lossless=True)
+
+            subject = self._editable_subject(source, root / "out")
+            ok, written = subject.save_cropped(None)
+            self.assertTrue(ok, written)
+            self.assertEqual(Path(written).read_bytes(), source.read_bytes())
+            subject.image = subject.image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            subject._crop_rect_img = QtCore.QRect(0, 0, *subject.image.size)
+            ok, written = subject.save_cropped(None)
+            self.assertTrue(ok, written)
+            with Image.open(written) as output:
+                self.assertEqual(output.n_frames, 1)
+                self.assertNotEqual(Path(written).read_bytes(), source.read_bytes())
+            subject.image.close()
+
+    def test_streamed_capture_rejects_a_file_edited_during_decode(self):
+        with temporary_directory() as root:
+            source = root / "sample.jpg"
+            with _pattern_image((22, 16)) as image:
+                image.save(source)
+            decode = image_save._decode_copy_source
+
+            def decode_then_change(*args):
+                result = decode(*args)
+                with source.open("ab") as output:
+                    output.write(b"concurrent update")
+                return result
+
+            with (
+                mock.patch.object(image_save, "_MAX_SOURCE_SNAPSHOT", 32),
+                mock.patch.object(image_save, "_decode_copy_source", side_effect=decode_then_change),
+            ):
+                with self.assertRaisesRegex(OSError, "source file changed"):
+                    image_save.load_copy_source(str(source))
 
     def test_decode_crossing_a_source_change_does_not_publish_stale_cache(self):
         with temporary_directory() as root:

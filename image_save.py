@@ -18,8 +18,8 @@ from PIL import Image, ImageOps
 _COPY_FORMATS = {".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
 _BATCH_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
 _SINGLE_SUFFIXES = _BATCH_SUFFIXES | {".gif"}
-# Keep the compressed snapshot bounded. Larger images use the ordinary loader
-# and are encoded when saved because their source bytes were not captured.
+# Bound the in-memory snapshot. Larger files are hashed through the same
+# descriptor before and after decode.
 _MAX_SOURCE_SNAPSHOT = 16 * 1024 * 1024
 
 
@@ -112,20 +112,41 @@ def load_copy_source(path: str) -> tuple[Image.Image, CopySource] | None:
     if expected_format is None:
         return None
     with open(path, "rb") as source:
-        if os.fstat(source.fileno()).st_size > _MAX_SOURCE_SNAPSHOT:
-            return None
-        data = source.read(_MAX_SOURCE_SNAPSHOT + 1)
-    if len(data) > _MAX_SOURCE_SNAPSHOT:
-        return None
+        before = os.fstat(source.fileno())
+        if before.st_size <= _MAX_SOURCE_SNAPSHOT:
+            data = source.read(_MAX_SOURCE_SNAPSHOT + 1)
+            if len(data) <= _MAX_SOURCE_SNAPSHOT:
+                with BytesIO(data) as buffer:
+                    return _decode_copy_source(buffer, expected_format, hashlib.sha256(data).digest())
 
-    with BytesIO(data) as buffer, Image.open(buffer) as image:
+        source.seek(0)
+        digest = hashlib.file_digest(source, "sha256").digest()
+        source.seek(0)
+        image, capture = _decode_copy_source(source, expected_format, digest)
+        try:
+            source.seek(0)
+            observed = hashlib.file_digest(source, "sha256").digest()
+            after = os.fstat(source.fileno())
+            if observed != digest or _version(before) != _version(after):
+                raise OSError(f"The source file changed while opening: {path}")
+        except BaseException:
+            image.close()
+            raise
+        return image, capture
+
+
+def _decode_copy_source(stream, expected_format: str, digest: bytes) -> tuple[Image.Image, CopySource]:
+    with Image.open(stream) as image:
         eligible = (
             image.format == expected_format
             and image.getexif().get(274, 1) == 1
-            and getattr(image, "n_frames", 1) == 1
         )
         current = ImageOps.exif_transpose(image)
-    return current, CopySource(hashlib.sha256(data).digest(), eligible)
+    return current, CopySource(digest, eligible)
+
+
+def _version(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _digest(path: Path) -> bytes:
@@ -149,7 +170,7 @@ def _destination_version(path: Path) -> tuple[int, ...] | None:
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
         raise OSError(f"Cannot safely replace a linked or non-regular output: {path}")
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return _version(info)
 
 
 @contextmanager
