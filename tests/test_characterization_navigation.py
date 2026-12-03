@@ -15,8 +15,46 @@ except ModuleNotFoundError:
     from helpers import get_qapplication  # type: ignore[no-redef]
 
 from PyQt6 import QtCore, QtWidgets
+from navigation import FolderHistory
 
 
+class FolderHistoryTests(unittest.TestCase):
+    def test_visit_after_back_discards_forward_entries_and_normalized_duplicates(self):
+        history = FolderHistory()
+        self.assertFalse(history.move(-1))
+        self.assertTrue(history.visit("Folder", str.casefold))
+        self.assertTrue(history.visit("Archive", str.casefold))
+        self.assertTrue(history.move(-1))
+        self.assertTrue(history.can_go_forward)
+        self.assertFalse(history.visit("FOLDER", str.casefold))
+        self.assertEqual(history.current, "Folder")
+        self.assertFalse(history.can_go_back)
+        self.assertFalse(history.can_go_forward)
+        self.assertFalse(history.move(1))
+
+    def test_back_forward_update_buttons_before_opening_the_original_path(self):
+        history = FolderHistory()
+        nested = "zip://memzip:2!/深い/"
+        outer = "zip://Outer.CBZ!/Dir/"
+        history.visit(outer, str.casefold)
+        history.visit(nested, str.casefold)
+        calls = []
+        subject = SimpleNamespace(
+            _folder_history=history,
+            _update_nav_buttons=lambda: calls.append(
+                ("buttons", history.can_go_back, history.can_go_forward),
+            ),
+            open_folder=lambda path, **args: calls.append(("open", path, args)),
+        )
+        application.CropperApp._nav_go(subject, -1)
+        application.CropperApp._nav_go(subject, 1)
+        application.CropperApp._nav_go(subject, 1)
+        self.assertEqual(calls, [
+            ("buttons", False, True),
+            ("open", outer, {"_from_history": True, "_src": "back"}),
+            ("buttons", True, False),
+            ("open", nested, {"_from_history": True, "_src": "forward"}),
+        ])
 
 
 class _RecordingPool:

@@ -38,7 +38,7 @@ from app_settings import StartupSettings
 from crop_geometry import CropBox, ViewTransform
 from crop_state import CropState
 from qt_crop_state import CropRectProjection, image_box, image_qrect
-from navigation import adjacent_thumbnail_row
+from navigation import FolderHistory, adjacent_thumbnail_row
 
 # ===== Background removal (optional) =====
 try:
@@ -6765,8 +6765,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
         # === ここから追加: サムネ用ナビバー（戻る／進む／上へ） ===
         # 履歴状態
-        self._nav_history: list[str] = []
-        self._nav_pos: int = -1
+        self._folder_history = FolderHistory()
         # === nav debug / epoch ===
         self._nav_epoch = 0        # open_folder を呼ぶたびに ++
         self._nav_debug = True     # True でログを出す（不要になったら False）
@@ -8852,24 +8851,11 @@ class CropperApp(QtWidgets.QMainWindow):
             pass
         # === 画像を直接読み込んだケースの履歴を正規化（重複や「進む」側を排除） ===
         try:
-            if not hasattr(self, "_nav_history"):
-                self._nav_history = []
-            if not hasattr(self, "_nav_pos"):
-                self._nav_pos = -1
+            if getattr(self, "folder", None):
+                def absolute_folder(path):
+                    return os.path.normcase(os.path.abspath(path))
 
-            cur_dir = os.path.normcase(os.path.abspath(self.folder)) if getattr(self, "folder", None) else None
-            if cur_dir:
-                # 進む側が残っていたら切り捨て
-                if 0 <= self._nav_pos < len(self._nav_history) - 1:
-                    self._nav_history = self._nav_history[:self._nav_pos + 1]
-
-                # 末尾と同じパスは追加しない（重複防止）
-                if not self._nav_history or os.path.normcase(os.path.abspath(self._nav_history[-1])) != cur_dir:
-                    self._nav_history.append(cur_dir)
-
-                # 現在位置を必ず末尾に合わせる
-                self._nav_pos = len(self._nav_history) - 1
-
+                self._folder_history.visit(absolute_folder(self.folder), absolute_folder)
             # ボタン更新（ここで“進む”が必ずグレーアウトになる）
             self._update_nav_buttons()
         except Exception:
@@ -9238,29 +9224,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
             # ====== 8) 履歴の更新（戻る/進む） ======
             if not _from_history:
-                # 初期化（保険）
-                if not hasattr(self, "_nav_history"):
-                    self._nav_history = []
-                    self._nav_pos = -1
-
-                # 「進む」側の枝は切る（分岐を捨てる）
-                if 0 <= self._nav_pos < len(self._nav_history) - 1:
-                    self._nav_history = self._nav_history[:self._nav_pos + 1]
-
-                # 正規化して重複 push を回避（C:\ と C:/ の揺れも吸収）
-                cur_norm  = self._norm_path(dir_path)
-                last_norm = self._norm_path(self._nav_history[-1]) if self._nav_history else None
-
-                if last_norm != cur_norm:
-                    self._nav_history.append(dir_path)
-                    self._nav_pos = len(self._nav_history) - 1
-                    if getattr(self, "_nav_debug", False):
-                        log_debug(f"[nav] push -> pos={self._nav_pos} path={dir_path}")
-                else:
-                    # 同じ場所なら pos を末尾に寄せるだけ（重複 push しない）
-                    self._nav_pos = len(self._nav_history) - 1
-                    if getattr(self, "_nav_debug", False):
-                        log_debug(f"[nav] skip-dup -> pos={self._nav_pos} path={dir_path}")
+                self._record_folder_visit(dir_path)
 
             # ====== 9) 表示更新 ======
             if self.image_list:
@@ -10366,20 +10330,17 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 pass
     
+    def _record_folder_visit(self, path: str, *, up: bool = False) -> None:
+        added = self._folder_history.visit(path, self._norm_path)
+        if getattr(self, "_nav_debug", False):
+            action = "push" if added else "skip-dup"
+            if up:
+                action += "(up)"
+            log_debug(f"[nav] {action} -> pos={self._folder_history.position} path={path}")
+
     def _update_nav_buttons(self):
-        # 履歴が無ければ初期化
-        if not hasattr(self, "_nav_history"):
-            self._nav_history = []
-        if not hasattr(self, "_nav_pos"):
-            self._nav_pos = -1
-
-        hist = self._nav_history
-        pos  = int(self._nav_pos)
-
-        # ◀ 戻る / ▶ 進む は「0 <= pos」の下限チェックが重要
-        can_back = (0 <= pos - 1)
-        can_fwd  = (0 <= pos < len(hist) - 1)
-
+        can_back = self._folder_history.can_go_back
+        can_fwd = self._folder_history.can_go_forward
         # 親フォルダがあるか（zip:// を含め VFS 全対応）
         cur_dir = getattr(self, "folder", "") or ""
         if cur_dir:
@@ -10401,17 +10362,14 @@ class CropperApp(QtWidgets.QMainWindow):
         if hasattr(self, "btn_nav_loop"): self.btn_nav_loop.setEnabled(True)
 
     def _nav_go(self, delta: int):
-        new_pos = self._nav_pos + int(delta)
-        if 0 <= new_pos < len(self._nav_history):
-            self._nav_pos = new_pos
-
+        if self._folder_history.move(int(delta)):
             # ★ 位置が変わった瞬間にまず反映
             try:
                 self._update_nav_buttons()
             except Exception:
                 pass
 
-            target = self._nav_history[self._nav_pos]
+            target = self._folder_history.current
             src = "back" if int(delta) < 0 else "forward"
             self.open_folder(target, _from_history=True, _src=src)
 
@@ -10517,25 +10475,7 @@ class CropperApp(QtWidgets.QMainWindow):
             return
 
         # --- 履歴に「上へ」を push（進む側を切る & 連続重複を回避） ---
-        if not hasattr(self, "_nav_history"):
-            self._nav_history = []
-            self._nav_pos = -1
-
-        if 0 <= self._nav_pos < len(self._nav_history) - 1:
-            self._nav_history = self._nav_history[:self._nav_pos + 1]
-
-        parent_norm = self._norm_path(parent)
-        last_norm = self._norm_path(self._nav_history[-1]) if self._nav_history else None
-
-        if last_norm != parent_norm:
-            self._nav_history.append(parent)
-            self._nav_pos = len(self._nav_history) - 1
-            if getattr(self, "_nav_debug", False):
-                log_debug(f"[nav] push(up) -> pos={self._nav_pos} path={parent}")
-        else:
-            self._nav_pos = len(self._nav_history) - 1
-            if getattr(self, "_nav_debug", False):
-                log_debug(f"[nav] skip-dup(up) -> pos={self._nav_pos} path={parent}")
+        self._record_folder_visit(parent, up=True)
 
         # ★ 履歴が変わった瞬間にまず反映
         try:
