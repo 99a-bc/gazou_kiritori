@@ -87,6 +87,35 @@ class CropStateTests(unittest.TestCase):
                         CropBox.from_size(*rect.getRect()).transformed(operation, (width, height)), expected,
                     )
 
+    def test_free_nudge_pin_fixed_nudge_and_unfix_keep_distinct_carry(self):
+        get_qapplication()
+        with temporary_directory() as root:
+            with patch.object(application, "__file__", str(root / "gazou_kiritori.py")):
+                window = application.CropperApp()
+            try:
+                path = root / "photo.png"
+                with Image.new("RGB", (10, 8)) as source:
+                    source.save(path)
+                self.assertTrue(window.open_image_from_path(str(path)))
+                window.label.drag_rect_img = QRect(2, 2, 4, 4)
+                self.assertEqual(window.nudge_edge("right", 1), 1)
+                free = CropBox(2, 2, 7, 6)
+                self.assertEqual(window._crop_state.snapshot.selection_for_save(), free)
+                window.pin_current_rect()
+                self.assertEqual(window._crop_state.snapshot.carry, free)
+                self.assertEqual(window.nudge_edge("left", 1), 1)
+                fixed = CropBox(3, 2, 7, 6)
+                snapshot = window._crop_state.snapshot
+                self.assertEqual(snapshot.draft, free)
+                self.assertEqual(snapshot.confirmed, fixed)
+                self.assertEqual(snapshot.selection_for_save(), fixed)
+                self.assertEqual(snapshot.carry, free)
+                window.unfix_fixed_mode()
+                self.assertEqual(window._crop_state.snapshot.draft, fixed)
+                self.assertEqual(window._crop_state.snapshot.selection_for_save(), fixed)
+            finally:
+                window.close()
+
     def test_original_fixed_carry_survives_orientation_and_output_matches_pixels(self):
         get_qapplication()
         with temporary_directory() as root:

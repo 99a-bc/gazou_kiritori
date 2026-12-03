@@ -30,6 +30,15 @@ class CropState:
         """Publish one transition without mutating previous snapshots."""
         self._snapshot = replace(self._snapshot, **changes)
 
+    def pin(self, box: CropBox) -> None:
+        self.update(fixed_mode=True, fixed=box, carry=box, confirmed=box)
+
+    def apply_nudge(self, box: CropBox, *, fixed: bool) -> None:
+        if fixed:
+            self.update(confirmed=box, fixed=box)
+        else:
+            self.update(confirmed=box, draft=box)
+
     def transform_current(self, operation: CropTransform, image_size: tuple[int, int]) -> None:
         """Transform the current selection while preserving the next-image reference."""
         fixed = self.snapshot.fixed

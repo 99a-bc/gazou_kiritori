@@ -36,7 +36,7 @@ from image_save import (
 from app_settings import StartupSettings
 from crop_geometry import CropBox, ViewTransform
 from crop_state import CropState
-from qt_crop_state import CropRectProjection, image_qrect
+from qt_crop_state import CropRectProjection, image_box, image_qrect
 from navigation import adjacent_thumbnail_row
 
 # ===== Background removal (optional) =====
@@ -12887,11 +12887,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 applied_for_counter = 0
 
         # 画像外OKのまま反映（パネルは動かさない）
-        self._crop_rect_img = QtCore.QRect(new_rect)
-        if fixed:
-            self.label.fixed_crop_rect_img = new_rect
-        else:
-            self.label.drag_rect_img = new_rect
+        self._crop_state.apply_nudge(image_box(new_rect), fixed=fixed)
 
         # ラベル座標を内部保持（描画用）。外へは移動通知を飛ばさない＝パネル据え置き
         x1, y1 = self.label.image_to_label_coords(new_rect.left(),  new_rect.top())
@@ -13900,10 +13896,8 @@ class CropperApp(QtWidgets.QMainWindow):
             QMessageBox.information(self, "固定化", "矩形のサイズが0です。")
             return
 
-        self.label.fixed_crop_mode = True
+        self._crop_state.pin(image_box(img_rect))
         self.label.fixed_crop_size = (w, h)
-        self.label.fixed_crop_rect_img = QtCore.QRect(img_rect)        # 画像座標で保持
-        self.label.fixed_crop_rect_img_base = QtCore.QRect(img_rect)   # ★基準矩形もここで初期化
 
         # --- 固定化サイズをカスタムサイズに同期し、トグルONにする ---
         self.custom_size = (w, h)
@@ -13928,8 +13922,6 @@ class CropperApp(QtWidgets.QMainWindow):
         label_rect = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
 
         self._crop_rect = label_rect
-        self._crop_rect_img = QtCore.QRect(img_rect)  # 今後も画像座標で使う
-
         # プレビュー＆サイズ表示を画像座標で更新
         self.update_crop_size_label(self._crop_rect_img, img_space=True)
         QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
