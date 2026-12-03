@@ -297,6 +297,10 @@ def save_full_lossy_image(
         same_file = overwrite and _same_file(source, destination)
         if same_file:
             can_reuse = image_unchanged and copy_source.eligible
+            if can_reuse and source_generation is not None:
+                source_generation.verify(source, copy_source.digest)
+                return True
+
             version = None if can_reuse else _destination_version(destination)
             if _digest(source) != copy_source.digest:
                 raise OSError(f"The source file changed after opening: {source}")

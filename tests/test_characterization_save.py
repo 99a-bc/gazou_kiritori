@@ -524,6 +524,26 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(mock.patch.object(application, "_IMG_CACHE", OrderedDict()))
 
+    def test_same_path_full_jpeg_rejects_new_generation_with_identical_bytes(self):
+        with temporary_directory() as root:
+            source = root / "photo.jpg"
+            with _pattern_image((22, 16)) as image:
+                image.save(source)
+            subject = self._editable_subject(source, root, overwrite=True)
+            original = source.read_bytes()
+            subject._crop_rect_img = QtCore.QRect(0, 0, 22, 16)
+            before = source.stat()
+            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+            updated_mtime = source.stat().st_mtime_ns
+            self.assertNotEqual(updated_mtime, before.st_mtime_ns)
+
+            ok, message = subject.save_cropped(None)
+
+            self.assertFalse(ok, message)
+            self.assertIn("source file changed", message)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(source.stat().st_mtime_ns, updated_mtime)
+
     def test_unchanged_jpeg_and_animated_webp_keep_bytes_above_snapshot_threshold(self):
         with temporary_directory() as root:
             jpeg = root / "sample.jpg"
