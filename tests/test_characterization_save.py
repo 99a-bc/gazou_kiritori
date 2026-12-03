@@ -882,7 +882,7 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
 
             for target, failure in (
                 ("PIL.Image.Image.save", partial_write),
-                ("image_save.os.replace", OSError("destination is locked")),
+                ("image_save._replace_existing", OSError("destination is locked")),
             ):
                 with self.subTest(target=target), mock.patch(target, side_effect=failure):
                     ok, _message = subject.save_cropped(None)
@@ -1338,7 +1338,7 @@ class SaveCollisionAndFailureCharacterizationTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"another writer")
             self.assertEqual(list(root.iterdir()), [destination])
 
-    def test_existing_png_save_preserves_the_file_object_and_truncates_output(self) -> None:
+    def test_existing_png_save_publishes_a_completed_smaller_image(self) -> None:
         with temporary_directory() as root, _pattern_image((20, 15)) as image:
             destination = root / "existing.png"
             image.save(destination)
@@ -1347,9 +1347,71 @@ class SaveCollisionAndFailureCharacterizationTests(unittest.TestCase):
                 application.save_encoded_image(expected, destination, overwrite=True)
                 _assert_same_pixels(self, destination, expected, expected_format="PNG")
             after = destination.stat()
-            self.assertTrue(os.path.samestat(before, after))
             self.assertLess(after.st_size, before.st_size)
             self.assertEqual(list(root.iterdir()), [destination])
+
+    def test_ordinary_png_replace_failure_keeps_original_and_removes_staging(self):
+        with temporary_directory() as root, _pattern_image((20, 15)) as image:
+            path = root / "original.png"
+            image.save(path)
+            original = path.read_bytes()
+            with mock.patch.object(image_save, "_replace_existing", side_effect=PermissionError("publish refused")) as publish:
+                with image.crop((1, 1, 5, 4)) as crop:
+                    with self.assertRaisesRegex(PermissionError, "publish refused"):
+                        image_save.save_encoded_image(crop, path, overwrite=True)
+            publish.assert_called_once()
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(root.iterdir()), [path])
+
+    def test_linked_output_is_not_replaced_or_written_through(self):
+        with temporary_directory() as root, _pattern_image((7, 5)) as image:
+            original = root / "original.png"
+            image.save(original)
+            contents = original.read_bytes()
+            linked_stat = SimpleNamespace(st_mode=original.stat().st_mode, st_nlink=2)
+            with mock.patch.object(Path, "lstat", return_value=linked_stat):
+                with self.assertRaisesRegex(OSError, "linked"):
+                    image_save.save_encoded_image(image, original, overwrite=True)
+            self.assertEqual(original.read_bytes(), contents)
+            self.assertEqual(list(root.glob(".gazou-save-*")), [])
+
+    def test_existing_output_modified_during_encoding_is_not_published(self):
+        with temporary_directory() as root, _pattern_image((7, 5)) as image:
+            path = root / "same.png"
+            image.save(path)
+            encode = Image.Image.save
+
+            def encode_with_external_edit(selected, staged, **options):
+                encode(selected, staged, **options)
+                path.write_bytes(b"updated existing destination")
+
+            with mock.patch.object(Image.Image, "save", autospec=True, side_effect=encode_with_external_edit):
+                with self.assertRaisesRegex(OSError, "output file changed"):
+                    image_save.save_encoded_image(image, path, overwrite=True)
+            self.assertEqual(path.read_bytes(), b"updated existing destination")
+            self.assertEqual(list(root.iterdir()), [path])
+
+    @unittest.skipUnless(os.name == "nt", "Windows metadata preservation")
+    def test_windows_replace_keeps_destination_stream_and_hidden_attribute(self):
+        import ctypes
+        import stat
+        from ctypes import wintypes
+
+        set_attributes = ctypes.WinDLL("kernel32", use_last_error=True).SetFileAttributesW
+        set_attributes.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+        set_attributes.restype = wintypes.BOOL
+        with temporary_directory() as root, _pattern_image((20, 15)) as image:
+            destination = root / "existing.png"
+            image.save(destination)
+            original_stream = Path(str(destination) + ":gazou_test")
+            original_stream.write_bytes(b"preserved destination stream")
+            attrs = destination.stat().st_file_attributes
+            self.assertTrue(set_attributes(str(destination), attrs | stat.FILE_ATTRIBUTE_HIDDEN))
+            with image.crop((1, 1, 4, 3)) as crop:
+                image_save.save_encoded_image(crop, destination, overwrite=True)
+                _assert_same_pixels(self, destination, crop, expected_format="PNG")
+            self.assertEqual(original_stream.read_bytes(), b"preserved destination stream")
+            self.assertTrue(destination.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
 
     def test_save_root_that_is_a_file_returns_failure_without_overwriting_it(
         self,

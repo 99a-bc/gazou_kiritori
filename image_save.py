@@ -199,6 +199,8 @@ def _destination_version(path: Path) -> tuple[int, ...] | None:
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
         raise OSError(f"Cannot safely replace a linked or non-regular output: {path}")
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError(f"Cannot safely replace a reparse point: {path}")
     return _version(info)
 
 
@@ -224,12 +226,33 @@ def _publish(temporary: Path, destination: Path, version: tuple[int, ...] | None
     if _destination_version(destination) != version:
         raise OSError(f"The output file changed during save: {destination}")
     if version is not None:
-        temporary.replace(destination)
+        _replace_existing(temporary, destination)
     elif os.name == "nt":
         # Windows rename refuses to replace a file created by a competing save.
         temporary.rename(destination)
     else:
         os.link(temporary, destination)
+
+
+def _replace_existing(temporary: Path, destination: Path) -> None:
+    if os.name != "nt":
+        shutil.copymode(destination, temporary, follow_symlinks=False)
+        temporary.replace(destination)
+        return
+
+    # Windows merges destination metadata (including the DACL and streams)
+    # into the replacement. Do not use a flag that ignores merge failures.
+    import ctypes
+    from ctypes import wintypes
+
+    replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+    replace.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID,
+    ]
+    replace.restype = wintypes.BOOL
+    if not replace(os.path.abspath(destination), os.path.abspath(temporary), None, 0, None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 def _encode(
@@ -248,35 +271,12 @@ def save_encoded_image(
     source_generation: SourceGeneration | None = None, source_digest: bytes | None = None,
     **save_options,
 ) -> None:
-    """Stage encoding, preserving the existing file object on ordinary overwrite."""
-    if not overwrite:
-        _encode(image, destination, None, save_options)
-        return
-
-    try:
-        with destination.open("rb") as existing:
-            before = os.fstat(existing.fileno())
-    except FileNotFoundError:
-        _encode(image, destination, None, save_options, source_generation, source_digest)
-        return
-
-    with _temporary_output(destination) as temporary:
-        image.save(temporary, **save_options)
-        if source_generation is not None:
-            source_generation.verify(destination, source_digest)
-        # The established overwrite updates the existing file object. Stage the
-        # encoder output first, then check the open handle before modifying it.
-        with temporary.open("rb") as encoded, destination.open("r+b") as output:
-            after = os.fstat(output.fileno())
-            if (
-                not os.path.samestat(before, after)
-                or before.st_size != after.st_size
-                or before.st_mtime_ns != after.st_mtime_ns
-                or before.st_ctime_ns != after.st_ctime_ns
-            ):
-                raise OSError(f"The output file changed during save: {destination}")
-            shutil.copyfileobj(encoded, output)
-            output.truncate()
+    """Publish only a completed encoding, checking the destination first."""
+    version = _destination_version(destination) if overwrite else None
+    _encode(
+        image, destination, version, save_options,
+        source_generation if overwrite else None, source_digest,
+    )
 
 
 def save_full_lossy_image(
