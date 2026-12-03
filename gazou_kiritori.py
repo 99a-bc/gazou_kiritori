@@ -35,6 +35,8 @@ from image_save import (
 )
 from app_settings import StartupSettings
 from crop_geometry import CropBox, ViewTransform
+from crop_state import CropState
+from qt_crop_state import CropRectProjection, image_qrect
 from navigation import adjacent_thumbnail_row
 
 # ===== Background removal (optional) =====
@@ -2873,12 +2875,23 @@ class CropLabel(QtWidgets.QLabel):
     fixedSelectionMade = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
     movedRect = QtCore.pyqtSignal(QtCore.QRect)
 
-    def __init__(self, mainwin):
+    drag_rect_img = CropRectProjection("draft")
+    fixed_crop_rect_img = CropRectProjection("fixed")
+    fixed_crop_rect_img_base = CropRectProjection("carry")
+
+    @property
+    def fixed_crop_mode(self):
+        return self._crop_state.snapshot.fixed_mode
+
+    @fixed_crop_mode.setter
+    def fixed_crop_mode(self, enabled):
+        self._crop_state.update(fixed_mode=bool(enabled))
+
+    def __init__(self, mainwin, *, crop_state=None):
         super().__init__(mainwin)
         self.mainwin = mainwin
+        self._crop_state = crop_state if crop_state is not None else CropState()
 
-        self.drag_rect_img = None
-        self.fixed_crop_rect_img = None    
         self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.drag_rect = None
         self.drag_origin = None
@@ -5786,9 +5799,11 @@ class InfoBanner(QtWidgets.QFrame):
 class CropperApp(QtWidgets.QMainWindow):
     # 取り扱う画像拡張子のリスト
     IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff', '.webp')
+    _crop_rect_img = CropRectProjection("confirmed")
    
     def __init__(self):
         super().__init__()
+        self._crop_state = CropState()
         self._suspend_chain_clear = 0
 
         # 欠損画像処理用のフラグ
@@ -6747,7 +6762,7 @@ class CropperApp(QtWidgets.QMainWindow):
         info_layout.addWidget(self.btn_next)
 
         # --- 画像表示用 CropLabel ---
-        self.label = CropLabel(self)
+        self.label = CropLabel(self, crop_state=self._crop_state)
         # --- プレースホルダ用フラグ初期化 & ダブルクリック監視 ---
         self._placeholder_active = False
         self._placeholder_path = ""
@@ -13266,25 +13281,27 @@ class CropperApp(QtWidgets.QMainWindow):
         # 元画像サイズ
         img_w, img_h = self.image.width, self.image.height
 
-        # ---- 画像座標の切り出し矩形を決定（fixed優先 → _crop_rect_img → rect から変換）----
-        img_rect = getattr(self.label, "fixed_crop_rect_img", None)
+        # Resolve image-space selection first, with a label-coordinate fallback.
+        crop_state = getattr(self, "_crop_state", None)
+        if crop_state is not None:
+            img_rect = image_qrect(crop_state.snapshot.selection_for_save())
+        else:
+            img_rect = getattr(self.label, "fixed_crop_rect_img", None)
+            if img_rect is None:
+                img_rect = getattr(self, "_crop_rect_img", None)
         if img_rect is not None:
             x = int(img_rect.left());  y = int(img_rect.top())
             w = int(img_rect.width()); h = int(img_rect.height())
         else:
-            if getattr(self, "_crop_rect_img", None) is not None:
-                x = int(self._crop_rect_img.left());  y = int(self._crop_rect_img.top())
-                w = int(self._crop_rect_img.width()); h = int(self._crop_rect_img.height())
-            else:
-                if rect is None:
-                    print("[SAVE ERROR] 切り出し範囲が指定されていません")
-                    return False, "切り出し範囲が指定されていません"
-                x1, y1 = rect.left(), rect.top()
-                x2, y2 = rect.left() + rect.width(), rect.top() + rect.height()
-                gx1, gy1 = self.label.label_to_image_coords(x1, y1)
-                gx2, gy2 = self.label.label_to_image_coords(x2, y2)
-                x = min(gx1, gx2); y = min(gy1, gy2)
-                w = abs(gx2 - gx1); h = abs(gy2 - gy1)
+            if rect is None:
+                print("[SAVE ERROR] 切り出し範囲が指定されていません")
+                return False, "切り出し範囲が指定されていません"
+            x1, y1 = rect.left(), rect.top()
+            x2, y2 = rect.left() + rect.width(), rect.top() + rect.height()
+            gx1, gy1 = self.label.label_to_image_coords(x1, y1)
+            gx2, gy2 = self.label.label_to_image_coords(x2, y2)
+            x = min(gx1, gx2); y = min(gy1, gy2)
+            w = abs(gx2 - gx1); h = abs(gy2 - gy1)
 
         # ★ 保存前の矩形サイズ（画像外にはみ出していてもそのまま保持）
         overlay_w = max(0, int(w))
