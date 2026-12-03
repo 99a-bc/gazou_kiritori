@@ -29,8 +29,9 @@ from PyQt6.QtWidgets import QSizePolicy, QMessageBox, QDialogButtonBox
 # ===== third-party (PIL) =====
 from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
+from image_loader import EditableSource, read_editable_source
 from image_save import (
-    SourceGeneration, batch_output_path, jpeg_compatible, load_copy_source,
+    SourceGeneration, batch_output_path, jpeg_compatible,
     save_encoded_image, write_single_crop,
 )
 from app_settings import StartupSettings
@@ -189,17 +190,14 @@ def _load_editable_image(path):
     signature = _image_source_signature(path)
     item = _image_cache_entry(path, signature)
     if item is not None:
-        return item["img"], item.get("copy_source"), item.get("source_generation")
-    physical = not is_zip_uri(path)
-    source_generation = SourceGeneration.capture(path) if physical else None
-    captured = load_copy_source(path) if physical else None
-    image, copy_source = captured if captured is not None else (open_image_any(path), None)
+        return EditableSource(item["img"], item.get("copy_source"), item.get("source_generation"))
+    source = read_editable_source(path, physical=not is_zip_uri(path), open_image=open_image_any)
     if signature is not None and _image_source_signature(path) == signature:
         _cache_put(
-            path, image, copy_source=copy_source, signature=signature,
-            source_generation=source_generation,
+            path, source.image, copy_source=source.copy_source, signature=signature,
+            source_generation=source.generation,
         )
-    return image, copy_source, source_generation
+    return source
 
 def _register_mem_zip(parent_zip_path: str, inner_name: str) -> str:
     """
@@ -13069,8 +13067,10 @@ class CropperApp(QtWidgets.QMainWindow):
         return jpeg_compatible(img, save_ext)
 
     def _set_editable_image(self, path):
-        image, self._copy_source, self._source_generation = _load_editable_image(path)
-        self.image = image.convert("RGBA") if image.mode in ("P", "PA") else image.copy()
+        source = _load_editable_image(path)
+        self._copy_source = source.copy_source
+        self._source_generation = source.generation
+        self.image = source.working_copy()
         # Rotate/flip and background removal replace the working image. Keep
         # its identity separate from the source bytes and from the batch recipe.
         self._unmodified_image = ref(self.image) if self._copy_source else None

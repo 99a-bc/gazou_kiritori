@@ -594,7 +594,8 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
                 with Image.new("RGB", (24, 18), "blue") as external:
                     external.save(replacement)
                 self._editable_subject(source, root)
-                with mock.patch.object(application, "load_copy_source", wraps=application.load_copy_source) as loader:
+                with mock.patch.object(application, "read_editable_source",
+                                       wraps=application.read_editable_source) as loader:
                     subject = self._editable_subject(source, root, overwrite=True)
                     loader.assert_not_called()
                 subject._crop_rect_img = QtCore.QRect(2, 3, 10, 9)
