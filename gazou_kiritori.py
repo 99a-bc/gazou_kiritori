@@ -4479,7 +4479,7 @@ class CropLabel(QtWidgets.QLabel):
         if r_img is None:
             return None
         x1, y1 = self.image_to_label_coords(r_img.left(),  r_img.top())
-        x2, y2 = self.image_to_label_coords(r_img.right(), r_img.bottom())
+        x2, y2 = self.image_to_label_coords(r_img.x() + r_img.width(), r_img.y() + r_img.height())
         return QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
     
     def _fixed_rect_labelcoords(self) -> QtCore.QRect | None:

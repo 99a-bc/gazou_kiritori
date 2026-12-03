@@ -377,14 +377,22 @@ class CropLabelGeometryCharacterizationTests(_CropLabelTestCase):
                 self.assertLessEqual(error, 1)
         self.assertEqual(maximum_error, 1)
 
-    def test_inclusive_imgrect_helper_collapses_one_pixel_selection(self) -> None:
+    def test_edit_rect_projection_keeps_a_single_image_pixel_at_identity(self) -> None:
         one_pixel = QtCore.QRect(2, 3, 1, 1)
         converted = self.label._imgrect_to_labelrect(one_pixel)
-        self.assertRect(converted, (2, 3, 0, 0))
+        self.assertRect(converted, (2, 3, 1, 1))
 
         self.label.drag_rect_img = QtCore.QRect(one_pixel)
         exclusive_edge_conversion = self.label._drag_rect_labelcoords()
         self.assertRect(exclusive_edge_conversion, (2, 3, 1, 1))
+
+    def test_edit_projection_has_no_display_minimum_during_zoom_out(self) -> None:
+        one_pixel = QtCore.QRect(0, 0, 1, 1)
+        self._configure_view(image_size=(10, 8), zoom=0.1)
+        self.label.drag_rect_img = one_pixel
+        self.assertRect(self.label._imgrect_to_labelrect(one_pixel), (0, 0, 0, 0))
+        self.assertRect(self.label.drag_rect_img, (0, 0, 1, 1))
+        self.assertEqual(CropBox.from_size(*one_pixel.getRect()).as_tuple(), (0, 0, 1, 1))
 
     def test_pure_transform_matches_legacy_rounding_at_zoom_extremes(self):
         for zoom in (0.1, 0.75, 1.0, 1.33, 8.0):
