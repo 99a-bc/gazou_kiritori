@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 from PIL import Image, ImageOps
 
@@ -323,3 +324,58 @@ def save_full_lossy_image(
         copy_source.digest if copy_source is not None else None,
     )
     return False
+
+
+def jpeg_compatible(image: Image.Image, extension: str) -> Image.Image:
+    try:
+        if (extension or "").lower() in ("jpg", "jpeg"):
+            if "A" in image.getbands():
+                with Image.new("RGBA", image.size, (255, 255, 255, 255)) as background:
+                    return Image.alpha_composite(background, image.convert("RGBA")).convert("RGB")
+            if image.mode not in ("RGB", "L", "CMYK"):
+                return image.convert("RGB")
+    except Exception:
+        pass
+    return image
+
+
+@dataclass(frozen=True)
+class CropWriteResult:
+    path: Path
+    representation: Literal["source_copy", "full_encoding", "encoding"]
+
+
+def write_single_crop(
+    cropped: Image.Image,
+    source: Image.Image,
+    source_path: str,
+    output_directory: Path,
+    output_name: str,
+    alpha_format: str,
+    *,
+    overwrite: bool,
+    full_cover: bool,
+    copy_source: CopySource | None,
+    source_generation: SourceGeneration | None,
+    image_unchanged: bool,
+) -> CropWriteResult:
+    encoding = single_image_encoding(output_name, source, cropped, alpha_format)
+    destination = encoding.path(output_directory, overwrite=overwrite)
+    image = jpeg_compatible(cropped, encoding.suffix[1:])
+    try:
+        if full_cover and encoding.allows_lossless_copy:
+            copied = save_full_lossy_image(
+                image, source_path, destination, copy_source, image_unchanged,
+                overwrite=overwrite, source_generation=source_generation, **encoding.options,
+            )
+            return CropWriteResult(destination, "source_copy" if copied else "full_encoding")
+
+        save_encoded_image(
+            image, destination, overwrite=overwrite, source_generation=source_generation,
+            source_digest=copy_source.digest if copy_source is not None else None,
+            **encoding.options,
+        )
+        return CropWriteResult(destination, "encoding")
+    finally:
+        if image is not cropped:
+            image.close()

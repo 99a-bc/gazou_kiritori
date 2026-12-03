@@ -30,8 +30,8 @@ from PyQt6.QtWidgets import QSizePolicy, QMessageBox, QDialogButtonBox
 from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
 from image_save import (
-    SourceGeneration, batch_output_path, load_copy_source, save_encoded_image,
-    save_full_lossy_image, single_image_encoding,
+    SourceGeneration, batch_output_path, jpeg_compatible, load_copy_source,
+    save_encoded_image, write_single_crop,
 )
 from app_settings import StartupSettings
 from crop_geometry import CropBox, ViewTransform
@@ -13066,25 +13066,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 self._schedule_preview(self._crop_rect_img)
 
     def _ensure_jpeg_compatible(self, img, save_ext: str):
-        """
-        JPEG保存に備えて Pillow Image を安全化する。
-        - αを含む場合は白背景に合成してRGB化
-        - JPEGが受け付けないモードはRGBへ
-        """
-        try:
-            save_ext = (save_ext or "").lower()
-            if save_ext in ("jpg", "jpeg"):
-                if "A" in img.getbands():
-                    # 透過は白で合成
-                    from PIL import Image
-                    bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
-                    img = Image.alpha_composite(bg, img.convert("RGBA")).convert("RGB")
-                elif img.mode not in ("RGB", "L", "CMYK"):
-                    img = img.convert("RGB")
-        except Exception:
-            # ここで落とすと保存全体が死ぬので黙ってフォールバック
-            pass
-        return img
+        return jpeg_compatible(img, save_ext)
 
     def _set_editable_image(self, path):
         image, self._copy_source, self._source_generation = _load_editable_image(path)
@@ -13158,68 +13140,28 @@ class CropperApp(QtWidgets.QMainWindow):
         # “画像全体を覆っているか” 判定（後でコピー保存に使う）
         is_full_cover = (left == 0 and top == 0 and right == img_w and bottom == img_h)
 
-        saved_path = None  # ★必ず定義しておく（dst_path未定義事故を防ぐ）
-
         try:
-            cropped = self.image.crop(box)
-
             # 保存先ルート（Path で保持）
-            if self.save_folder:
-                save_root = Path(self.save_folder)
-            else:
-                save_root = Path(self._get_image_source_dir(self.image_path))
-
-            save_root = save_root.expanduser()
-            save_root.mkdir(parents=True, exist_ok=True)
-
-            encoding = single_image_encoding(
-                self._output_name_from_image_path(), self.image, cropped,
-                getattr(self, "alpha_output_format", "png"),
-            )
-            save_ext = encoding.suffix[1:]
-            save_kw = encoding.options
-
-            # save対象（jpgのときだけ互換化）
-            def _img_for_save(img):
-                if save_ext in ("jpg", "jpeg"):
-                    return self._ensure_jpeg_compatible(img, save_ext)
-                return img
-
-            copy_candidate = is_full_cover and encoding.allows_lossless_copy
-            copy_source = getattr(self, "_copy_source", None)
-            source_generation = getattr(self, "_source_generation", None)
-
-            def _save_full_lossy(destination):
+            overwrite = getattr(self, "overwrite_mode", False)
+            with self.image.crop(box) as cropped:
+                save_root = Path(self.save_folder or self._get_image_source_dir(self.image_path)).expanduser()
+                save_root.mkdir(parents=True, exist_ok=True)
                 original = getattr(self, "_unmodified_image", None)
-                return save_full_lossy_image(
-                    _img_for_save(cropped),
-                    self.image_path,
-                    Path(destination),
-                    copy_source,
-                    original is not None and original() is self.image,
-                    overwrite=getattr(self, "overwrite_mode", False),
-                    source_generation=source_generation,
-                    **save_kw,
+                written = write_single_crop(
+                    cropped, self.image, self.image_path, save_root,
+                    self._output_name_from_image_path(), getattr(self, "alpha_output_format", "png"),
+                    overwrite=overwrite, full_cover=is_full_cover,
+                    copy_source=getattr(self, "_copy_source", None),
+                    source_generation=getattr(self, "_source_generation", None),
+                    image_unchanged=original is not None and original() is self.image,
                 )
 
-            # ========== 上書き保存モード ==========
-            if getattr(self, "overwrite_mode", False):
+            dst_path = str(written.path)
+            prefix = "上書き保存" if overwrite else "保存"
+            representation = {"source_copy": "(コピーで無劣化)", "full_encoding": "(エンコード)", "encoding": ""}
+            print(f"{prefix}{representation[written.representation]}:", dst_path)
 
-                dst_path = str(encoding.path(save_root, overwrite=True))
-
-                # ---- “全体覆い”かつロッシー形式かつ拡張子も同じならコピーで無劣化 ----
-                if copy_candidate:
-                    copied = _save_full_lossy(dst_path)
-                    print("上書き保存(コピーで無劣化):" if copied else "上書き保存(エンコード):", dst_path)
-                else:
-                    save_encoded_image(
-                        _img_for_save(cropped), Path(dst_path), overwrite=True,
-                        source_generation=source_generation,
-                        source_digest=copy_source.digest if copy_source is not None else None,
-                        **save_kw,
-                    )
-                    print("上書き保存:", dst_path)
-
+            if overwrite:
                 # mtime を確実に動かす（低粒度FS対策）
                 try:
                     os.utime(dst_path, None)
@@ -13298,34 +13240,11 @@ class CropperApp(QtWidgets.QMainWindow):
                 except Exception as e:
                     print("[thumb] invalidate request failed:", e)
 
-                saved_path = dst_path
-
-                try:
-                    self._update_last_saved_size_from_path(saved_path)
-                except Exception:
-                    pass
-                return True, saved_path
-
-            # ========== 通常（連番保存） ==========
-            candidate = str(encoding.path(save_root, overwrite=False))
-
-            # “全体覆い”かつ ロッシー形式で拡張子も同じなら コピーで無劣化
-            if copy_candidate:
-                copied = _save_full_lossy(candidate)
-                print("保存(コピーで無劣化):" if copied else "保存(エンコード):", candidate)
-            else:
-                save_encoded_image(
-                    _img_for_save(cropped), Path(candidate), overwrite=False, **save_kw,
-                )
-                print("保存:", candidate)
-
-            saved_path = candidate
-
             try:
-                self._update_last_saved_size_from_path(saved_path)
+                self._update_last_saved_size_from_path(dst_path)
             except Exception:
                 pass
-            return True, saved_path
+            return True, dst_path
 
         except Exception as e:
             print("[SAVE ERROR]", e)
