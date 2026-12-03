@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import QSizePolicy, QMessageBox, QDialogButtonBox
 from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
 from image_save import (
-    batch_output_path, load_copy_source, save_encoded_image,
+    SourceGeneration, batch_output_path, load_copy_source, save_encoded_image,
     save_full_lossy_image, single_image_encoding,
 )
 from app_settings import StartupSettings
@@ -165,11 +165,14 @@ def _cache_get(path_or_uri):
     return item["img"] if item is not None else None
 
 
-def _cache_put(path_or_uri, img, *, copy_source=None, signature=None):
+def _cache_put(path_or_uri, img, *, copy_source=None, signature=None, source_generation=None):
     key = norm_vpath(path_or_uri)
     sig = _sig_for(path_or_uri) if signature is None else signature
     with _IMG_CACHE_LOCK:
-        _IMG_CACHE[key] = {"sig": sig, "img": img, "copy_source": copy_source}
+        _IMG_CACHE[key] = {
+            "sig": sig, "img": img, "copy_source": copy_source,
+            "source_generation": source_generation,
+        }
         _IMG_CACHE.move_to_end(key)
         log_debug(f"[img-cache] PUT  key={key}  size={len(_IMG_CACHE)}/{_IMG_CACHE_MAX}")
         while len(_IMG_CACHE) > _IMG_CACHE_MAX:
@@ -184,12 +187,17 @@ def _load_editable_image(path):
     signature = _image_source_signature(path)
     item = _image_cache_entry(path, signature)
     if item is not None:
-        return item["img"], item.get("copy_source")
-    captured = None if is_zip_uri(path) else load_copy_source(path)
+        return item["img"], item.get("copy_source"), item.get("source_generation")
+    physical = not is_zip_uri(path)
+    source_generation = SourceGeneration.capture(path) if physical else None
+    captured = load_copy_source(path) if physical else None
     image, copy_source = captured if captured is not None else (open_image_any(path), None)
     if signature is not None and _image_source_signature(path) == signature:
-        _cache_put(path, image, copy_source=copy_source, signature=signature)
-    return image, copy_source
+        _cache_put(
+            path, image, copy_source=copy_source, signature=signature,
+            source_generation=source_generation,
+        )
+    return image, copy_source, source_generation
 
 def _register_mem_zip(parent_zip_path: str, inner_name: str) -> str:
     """
@@ -13224,7 +13232,7 @@ class CropperApp(QtWidgets.QMainWindow):
         return img
 
     def _set_editable_image(self, path):
-        image, self._copy_source = _load_editable_image(path)
+        image, self._copy_source, self._source_generation = _load_editable_image(path)
         self.image = image.convert("RGBA") if image.mode in ("P", "PA") else image.copy()
         # Rotate/flip and background removal replace the working image. Keep
         # its identity separate from the source bytes and from the batch recipe.
@@ -13321,6 +13329,8 @@ class CropperApp(QtWidgets.QMainWindow):
                 return img
 
             copy_candidate = is_full_cover and encoding.allows_lossless_copy
+            copy_source = getattr(self, "_copy_source", None)
+            source_generation = getattr(self, "_source_generation", None)
 
             def _save_full_lossy(destination):
                 original = getattr(self, "_unmodified_image", None)
@@ -13328,9 +13338,10 @@ class CropperApp(QtWidgets.QMainWindow):
                     _img_for_save(cropped),
                     self.image_path,
                     Path(destination),
-                    getattr(self, "_copy_source", None),
+                    copy_source,
                     original is not None and original() is self.image,
                     overwrite=getattr(self, "overwrite_mode", False),
+                    source_generation=source_generation,
                     **save_kw,
                 )
 
@@ -13345,7 +13356,10 @@ class CropperApp(QtWidgets.QMainWindow):
                     print("上書き保存(コピーで無劣化):" if copied else "上書き保存(エンコード):", dst_path)
                 else:
                     save_encoded_image(
-                        _img_for_save(cropped), Path(dst_path), overwrite=True, **save_kw,
+                        _img_for_save(cropped), Path(dst_path), overwrite=True,
+                        source_generation=source_generation,
+                        source_digest=copy_source.digest if copy_source is not None else None,
+                        **save_kw,
                     )
                     print("上書き保存:", dst_path)
 
@@ -13761,6 +13775,10 @@ class CropperApp(QtWidgets.QMainWindow):
                 from PIL import Image, ImageOps
 
                 # 画像を開く
+                source_generation = (
+                    SourceGeneration.capture(src)
+                    if overwrite and not is_zip_uri(src) else None
+                )
                 img = open_image_any(src)
 
                 # ★ 今の画像に至る変形履歴を、対象画像にも同じ順序で適用
@@ -13832,7 +13850,10 @@ class CropperApp(QtWidgets.QMainWindow):
                     save_kwargs["quality"] = 95
                     save_kwargs["subsampling"] = 0
 
-                save_encoded_image(cropped, dst_path, overwrite=overwrite, **save_kwargs)
+                save_encoded_image(
+                    cropped, dst_path, overwrite=overwrite,
+                    source_generation=source_generation, **save_kwargs,
+                )
                 processed += 1
                 _log("[BATCH] saved OK", str(dst_path))
 

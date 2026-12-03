@@ -584,6 +584,61 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "source file changed"):
                     image_save.load_copy_source(str(source))
 
+    def test_cached_source_change_blocks_partial_same_file_overwrite_only(self):
+        for suffix in ("png", "jpg", "webp"):
+            with self.subTest(suffix=suffix), temporary_directory() as root:
+                source = root / f"photo.{suffix}"
+                replacement = root / f"replacement.{suffix}"
+                with Image.new("RGB", (22, 16), "red") as original:
+                    original.save(source)
+                with Image.new("RGB", (24, 18), "blue") as external:
+                    external.save(replacement)
+                self._editable_subject(source, root)
+                with mock.patch.object(application, "load_copy_source", wraps=application.load_copy_source) as loader:
+                    subject = self._editable_subject(source, root, overwrite=True)
+                    loader.assert_not_called()
+                subject._crop_rect_img = QtCore.QRect(2, 3, 10, 9)
+                replacement.replace(source)
+                unchanged = source.read_bytes()
+
+                ok, message = subject.save_cropped(None)
+                self.assertFalse(ok, message)
+                self.assertIn("source file changed", message)
+                self.assertEqual(source.read_bytes(), unchanged)
+                self.assertEqual(list(root.glob(".gazou-save-*")), [])
+
+                subject.save_folder = str(root / "separate")
+                ok, saved = subject.save_cropped(None)
+                self.assertTrue(ok, saved)
+                with Image.open(saved) as output:
+                    self.assertEqual(output.size, (10, 9))
+                    red, green, blue = output.convert("RGB").getpixel((0, 0))
+                    self.assertGreater(red, 220)
+                    self.assertLess(max(green, blue), 30)
+
+    def test_external_replacement_while_encoding_retains_updated_source(self):
+        with temporary_directory() as root, _pattern_image((15, 10)) as original:
+            source = root / "photo.png"
+            replacement = root / "other.png"
+            original.save(source)
+            with Image.new("RGB", (7, 5), "white") as fresh:
+                fresh.save(replacement)
+            external_bytes = replacement.read_bytes()
+            subject = self._editable_subject(source, root, overwrite=True)
+            subject._crop_rect_img = QtCore.QRect(2, 3, 10, 5)
+            encode = Image.Image.save
+
+            def encode_and_replace(image, path, **options):
+                encode(image, path, **options)
+                replacement.replace(source)
+
+            with mock.patch.object(Image.Image, "save", autospec=True, side_effect=encode_and_replace):
+                ok, message = subject.save_cropped(None)
+            self.assertFalse(ok, message)
+            self.assertIn("source file changed", message)
+            self.assertEqual(source.read_bytes(), external_bytes)
+            self.assertEqual(list(root.iterdir()), [source])
+
     def test_decode_crossing_a_source_change_does_not_publish_stale_cache(self):
         with temporary_directory() as root:
             source = root / "source.png"

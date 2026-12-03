@@ -30,6 +30,35 @@ class CopySource:
 
 
 @dataclass(frozen=True)
+class SourceGeneration:
+    path: Path
+    version: tuple[int, ...]
+
+    @classmethod
+    def capture(cls, path: str) -> "SourceGeneration | None":
+        source = Path(path)
+        try:
+            return cls(source, _version(source.stat()))
+        except OSError:
+            return None
+
+    def verify(self, destination: Path, digest: bytes | None) -> None:
+        try:
+            observed = _version(destination.stat())
+        except FileNotFoundError:
+            observed = None
+
+        same_name = os.path.normcase(os.path.abspath(self.path)) == os.path.normcase(
+            os.path.abspath(destination)
+        )
+        same_loaded_file = observed is not None and observed[:2] == self.version[:2]
+        if not (same_name or same_loaded_file):
+            return
+        if observed != self.version or (digest is not None and _digest(destination) != digest):
+            raise OSError(f"The source file changed after opening: {self.path}")
+
+
+@dataclass(frozen=True)
 class SingleImageEncoding:
     base: str
     original_suffix: str
@@ -205,14 +234,19 @@ def _publish(temporary: Path, destination: Path, version: tuple[int, ...] | None
 
 def _encode(
     image: Image.Image, destination: Path, version: tuple[int, ...] | None, save_options,
+    source_generation: SourceGeneration | None = None, source_digest: bytes | None = None,
 ) -> None:
     with _temporary_output(destination) as temporary:
         image.save(temporary, **save_options)
+        if source_generation is not None:
+            source_generation.verify(destination, source_digest)
         _publish(temporary, destination, version)
 
 
 def save_encoded_image(
-    image: Image.Image, destination: Path, *, overwrite: bool, **save_options,
+    image: Image.Image, destination: Path, *, overwrite: bool,
+    source_generation: SourceGeneration | None = None, source_digest: bytes | None = None,
+    **save_options,
 ) -> None:
     """Stage encoding, preserving the existing file object on ordinary overwrite."""
     if not overwrite:
@@ -223,11 +257,13 @@ def save_encoded_image(
         with destination.open("rb") as existing:
             before = os.fstat(existing.fileno())
     except FileNotFoundError:
-        _encode(image, destination, None, save_options)
+        _encode(image, destination, None, save_options, source_generation, source_digest)
         return
 
     with _temporary_output(destination) as temporary:
         image.save(temporary, **save_options)
+        if source_generation is not None:
+            source_generation.verify(destination, source_digest)
         # The established overwrite updates the existing file object. Stage the
         # encoder output first, then check the open handle before modifying it.
         with temporary.open("rb") as encoded, destination.open("r+b") as output:
@@ -251,6 +287,7 @@ def save_full_lossy_image(
     image_unchanged: bool,
     *,
     overwrite: bool = True,
+    source_generation: SourceGeneration | None = None,
     **save_options,
 ) -> bool:
     """Save the rendered image or publish a verified byte-for-byte source copy."""
@@ -264,7 +301,7 @@ def save_full_lossy_image(
                 raise OSError(f"The source file changed after opening: {source}")
             if can_reuse:
                 return True
-            _encode(image, destination, version, save_options)
+            _encode(image, destination, version, save_options, source_generation, copy_source.digest)
             return False
         elif image_unchanged and copy_source.eligible:
             version = _destination_version(destination) if overwrite else None
@@ -275,8 +312,14 @@ def save_full_lossy_image(
                 except OSError:
                     matches = False
                 if matches:
+                    if overwrite and source_generation is not None:
+                        source_generation.verify(destination, copy_source.digest)
                     _publish(temporary, destination, version)
                     return True
     version = _destination_version(destination) if overwrite else None
-    _encode(image, destination, version, save_options)
+    _encode(
+        image, destination, version, save_options,
+        source_generation if overwrite else None,
+        copy_source.digest if copy_source is not None else None,
+    )
     return False
