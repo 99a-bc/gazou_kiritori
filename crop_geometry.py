@@ -63,6 +63,41 @@ class CropBox:
     def as_tuple(self) -> tuple[int, int, int, int]:
         return self.left, self.top, self.right, self.bottom
 
+    def nudge_edge(
+        self, side: str, delta: int, image_size: tuple[int, int] | None,
+    ) -> tuple["CropBox", int, int] | None:
+        """Move one edge and report the old and new boundary pixel for the counter."""
+        left, top, right, bottom = self.as_tuple()
+        # The inclusive Qt edge rule leaves one pixel between opposing edges.
+        # In a half-open box this is a minimum width or height of two.
+        if side == "top":
+            old = top
+            top = min(top + delta, bottom - 2)
+            if image_size is not None:
+                top = max(0, top)
+            new = top
+        elif side == "bottom":
+            old = bottom - 1
+            bottom = max(bottom + delta, top + 2)
+            if image_size is not None:
+                bottom = min(image_size[1], bottom)
+            new = bottom - 1
+        elif side == "left":
+            old = left
+            left = min(left + delta, right - 2)
+            if image_size is not None:
+                left = max(0, left)
+            new = left
+        elif side == "right":
+            old = right - 1
+            right = max(right + delta, left + 2)
+            if image_size is not None:
+                right = min(image_size[0], right)
+            new = right - 1
+        else:
+            return None
+        return CropBox(left, top, right, bottom), old, new
+
     def transformed(self, operation: CropTransform, image_size: tuple[int, int]) -> "CropBox | None":
         width, height = image_size
         left, top, right, bottom = self.as_tuple()

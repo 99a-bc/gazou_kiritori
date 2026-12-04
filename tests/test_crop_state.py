@@ -15,6 +15,18 @@ from tests.helpers import get_qapplication, temporary_directory
 
 
 class CropStateTests(unittest.TestCase):
+    def test_nudge_keeps_the_legacy_boundary_pixel_and_minimum_edge_spacing(self):
+        initial = CropBox(2, 3, 6, 7)
+        for side, delta, bounds, expected in (
+            ("left", 10, None, (CropBox(4, 3, 6, 7), 2, 4)),
+            ("top", -10, (8, 8), (CropBox(2, 0, 6, 7), 3, 0)),
+            ("right", 9, (8, 8), (CropBox(2, 3, 8, 7), 5, 7)),
+            ("bottom", -9, None, (CropBox(2, 3, 6, 5), 6, 4)),
+        ):
+            with self.subTest(side=side):
+                self.assertEqual(initial.nudge_edge(side, delta, bounds), expected)
+        self.assertIsNone(initial.nudge_edge("diagonal", 2, None))
+
     def test_snapshot_preserves_draft_confirmed_fixed_and_carry_coordinates(self):
         state = CropState()
         free = CropBox.from_size(-3, 2, 8, 5)

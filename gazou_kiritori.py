@@ -12568,54 +12568,15 @@ class CropperApp(QtWidgets.QMainWindow):
         if r.isNull():
             return 0
 
-        left, top, right, bottom = r.left(), r.top(), r.right(), r.bottom()
-
-        # 幅・高さが 1px 未満にならないようにしつつ、制限ON時は操作中の辺だけを画像端で止める
-        applied = 0
-        if side == "top":
-            old = top
-            new = min(old + delta_px, bottom - 1)
-            top = new
-            applied = new - old
-            old_edge, new_edge = old, new
-        elif side == "bottom":
-            old = bottom
-            new = max(old + delta_px, top + 1)
-            bottom = new
-            applied = new - old
-            old_edge, new_edge = old, new
-        elif side == "left":
-            old = left
-            new = min(old + delta_px, right - 1)
-            left = new
-            applied = new - old
-            old_edge, new_edge = old, new
-        elif side == "right":
-            old = right
-            new = max(old + delta_px, left + 1)
-            right = new
-            applied = new - old
-            old_edge, new_edge = old, new
-        else:
+        constrain = bool(getattr(self, "constrain_crop_to_image", False))
+        image = getattr(self, "image", None)
+        bounds = image.size if constrain and image is not None else None
+        result = image_box(r).nudge_edge(side, delta_px, bounds)
+        if result is None:
             return 0
-
-        if bool(getattr(self, "constrain_crop_to_image", False)) and getattr(self, "image", None) is not None:
-            img_w, img_h = self.image.size
-            if side == "top":
-                top = max(0, min(top, bottom - 1))
-            elif side == "bottom":
-                bottom = min(img_h - 1, max(bottom, top + 1))
-            elif side == "left":
-                left = max(0, min(left, right - 1))
-            elif side == "right":
-                right = min(img_w - 1, max(right, left + 1))
-            new_edge = {"top": top, "bottom": bottom, "left": left, "right": right}[side]
-            applied = new_edge - old_edge
-            applied_for_counter = applied
-        else:
-            applied_for_counter = applied
-
-        new_rect = QtCore.QRect(QtCore.QPoint(left, top), QtCore.QPoint(right, bottom))
+        box, old_edge, new_edge = result
+        applied_for_counter = new_edge - old_edge
+        new_rect = image_qrect(box)
 
         # ========= カウンタ抑制判定（画像外に出ている間は増減させない） =========
         img_w = img_h = None
@@ -12643,7 +12604,7 @@ class CropperApp(QtWidgets.QMainWindow):
             if v > vmax: return +1
             return 0
 
-        if img_w is not None and img_h is not None and not bool(getattr(self, "constrain_crop_to_image", False)):
+        if img_w is not None and img_h is not None and not constrain:
             if side in ("top", "bottom"):
                 vmin, vmax = 0, img_h - 1
             else:
@@ -12656,7 +12617,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 applied_for_counter = 0
 
         # 画像外OKのまま反映（パネルは動かさない）
-        self._crop_state.apply_nudge(image_box(new_rect), fixed=fixed)
+        self._crop_state.apply_nudge(box, fixed=fixed)
 
         # ラベル座標を内部保持（描画用）。外へは移動通知を飛ばさない＝パネル据え置き
         x1, y1 = self.label.image_to_label_coords(new_rect.left(),  new_rect.top())
