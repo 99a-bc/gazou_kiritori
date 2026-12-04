@@ -8344,21 +8344,17 @@ class CropperApp(QtWidgets.QMainWindow):
             r_lbl = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1) + 1, abs(y2 - y1) + 1)
 
             if is_fixed:
-                self.label.fixed_crop_mode = True
-                self.label.fixed_crop_rect_img = QtCore.QRect(rect_img)
+                self._crop_state.restore_selection(
+                    image_box(rect_img), fixed=True, remember=not rect_img.isNull(),
+                )
                 try:
                     self.label._sync_fixed_size_from_rect()
-                except Exception:
-                    pass
-                try:
-                    self._sync_fixed_rect_base_to_current()
                 except Exception:
                     pass
                 if hasattr(self, "show_action_panel"):
                     self.show_action_panel(r_lbl, True)
             else:
-                self._crop_rect_img = QtCore.QRect(rect_img)
-                self.label.drag_rect_img = QtCore.QRect(rect_img)
+                self._crop_state.restore_selection(image_box(rect_img), fixed=False)
                 self._crop_rect = QtCore.QRect(r_lbl)
                 if hasattr(self, "show_action_panel"):
                     self.show_action_panel(r_lbl, False)
@@ -8558,7 +8554,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 try:
                     cur_fixed = getattr(self.label, "fixed_crop_rect_img", None)
                     if getattr(self.label, "fixed_crop_mode", False) and cur_fixed is not None and not cur_fixed.isNull():
-                        self.label.fixed_crop_rect_img_base = QtCore.QRect(cur_fixed)
+                        self._crop_state.remember_fixed()
                         log_debug(
                             "[open/light] restored fixed rect base =",
                             tuple(self.label.fixed_crop_rect_img_base.getRect())
@@ -9509,7 +9505,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self.label._pan_offset_x = 0
         self.label._pan_offset_y = 0
         self._crop_rect = None
-        self._crop_rect_img = None
+        self._crop_state.confirm_selection(None)
         self.crop_size_label.setText("0 x 0")
 
         # === 内部リセット区間：チェーン解放を一時停止 ===
@@ -11970,17 +11966,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 self.image = pil_out
 
                 # ★矩形も「新しい画像全体」に追従させる
-                new_full = QtCore.QRect(0, 0, self.image.width, self.image.height)
-                self._crop_rect_img = QtCore.QRect(new_full)
-                try:
-                    if getattr(self.label, "fixed_crop_mode", False):
-                        self.label.fixed_crop_rect_img = QtCore.QRect(new_full)
-                        self.label.drag_rect_img = None
-                    else:
-                        self.label.drag_rect_img = QtCore.QRect(new_full)
-                        self.label.fixed_crop_rect_img = None
-                except Exception:
-                    pass
+                self._crop_state.cover_new_image(CropBox(0, 0, self.image.width, self.image.height))
 
                 log_debug(f"[BG] apply rect+trim: box={box}")
 
@@ -12005,11 +11991,9 @@ class CropperApp(QtWidgets.QMainWindow):
                     if r is not None:
                         bounds = QtCore.QRect(0, 0, self.image.width, self.image.height)
                         r = r.intersected(bounds)
-                        self._crop_rect_img = QtCore.QRect(r)
-                        if getattr(self.label, "fixed_crop_mode", False):
-                            self.label.fixed_crop_rect_img = QtCore.QRect(r)
-                        else:
-                            self.label.drag_rect_img = QtCore.QRect(r)
+                        self._crop_state.edit_box(
+                            image_box(r), fixed=self._crop_state.snapshot.fixed_mode, confirm=True,
+                        )
                 except Exception:
                     pass
 

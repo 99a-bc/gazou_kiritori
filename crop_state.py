@@ -78,6 +78,23 @@ class CropState:
     def cancel(self) -> None:
         self._snapshot = CropSnapshot()
 
+    def restore_selection(self, box: CropBox, *, fixed: bool, remember: bool = False) -> None:
+        """Restore a saved image-space selection without applying edit constraints again."""
+        if fixed:
+            if remember:
+                self.update(fixed_mode=True, fixed=box, carry=box)
+            else:
+                self.update(fixed_mode=True, fixed=box)
+        else:
+            self.update(draft=box, confirmed=box)
+
+    def cover_new_image(self, box: CropBox) -> None:
+        """Cover an image trimmed by a pixel operation while keeping navigation carry."""
+        if self.snapshot.fixed_mode:
+            self.update(fixed=box, draft=None, confirmed=box)
+        else:
+            self.update(draft=box, fixed=None, confirmed=box)
+
     def apply_nudge(self, box: CropBox, *, fixed: bool) -> None:
         self.edit_box(box, fixed=fixed, confirm=True)
 

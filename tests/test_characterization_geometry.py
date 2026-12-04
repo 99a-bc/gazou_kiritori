@@ -238,6 +238,32 @@ class CropLabelGeometryCharacterizationTests(_CropLabelTestCase):
         self.assertRect(width_change, (2, 2, 7, 3))
         self.assertRect(height_change, (2, 2, 4, 6))
 
+    def test_eight_drag_handles_update_the_candidate_before_the_move_signal(self):
+        cases = {
+            "t": (0, 1, (3, 1, 4, 5)), "tr": (9, 1, (3, 1, 7, 5)),
+            "r": (9, 0, (3, 3, 7, 3)), "br": (9, 7, (3, 3, 7, 5)),
+            "b": (0, 7, (3, 3, 4, 5)), "bl": (1, 7, (1, 3, 6, 5)),
+            "l": (1, 0, (1, 3, 6, 3)), "tl": (1, 1, (1, 1, 6, 5)),
+            "crossed": (8, 0, (6, 3, 3, 3)),
+        }
+        self.label.adjust_mode = True
+        observed = []
+        self.label.movedRect.connect(lambda _rect: observed.append(self.label._crop_state.snapshot))
+        for handle, (x, y, shape) in cases.items():
+            with self.subTest(handle=handle):
+                initial = QtCore.QRect(3, 3, 4, 3)
+                self.label.drag_rect_img = initial
+                self.label._resize_start_rect_img = initial
+                self.label._resize_handle = "l" if handle == "crossed" else handle
+                observed.clear()
+
+                self.label.mouseMoveEvent(_MouseMoveEvent(x, y))  # type: ignore[arg-type]
+
+                self.assertRect(self.label.drag_rect_img, shape)
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0].draft, CropBox.from_size(*shape))
+                self.assertIsNone(observed[0].confirmed)
+
     def test_small_odd_even_landscape_and_portrait_image_bounds(self) -> None:
         for size in ((1, 1), (2, 2), (7, 3), (3, 7), (5, 7), (6, 8)):
             with self.subTest(size=size):

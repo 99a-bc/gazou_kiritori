@@ -216,3 +216,39 @@ class CropStateTests(unittest.TestCase):
                     self.assertEqual(output.tobytes(), expected_image.tobytes())
             finally:
                 window.close()
+
+    def test_fixed_carry_then_overwrite_reopens_the_expected_pixels(self):
+        get_qapplication()
+        with temporary_directory() as root:
+            with patch.object(application, "__file__", str(root / "gazou_kiritori.py")):
+                window = application.CropperApp()
+            try:
+                first = root / "a.png"
+                second = root / "b.png"
+                with Image.new("RGB", (10, 8), "red") as source:
+                    source.save(first)
+                    source.putdata([(x * 21, y * 31, x + y) for y in range(8) for x in range(10)])
+                    source.save(second)
+                    first_box = CropBox(2, 2, 7, 6)
+                    expected = source.crop(first_box.as_tuple())
+                self.assertTrue(window.open_image_from_path(str(first)))
+                window.label.drag_rect_img = QRect(2, 2, 5, 4)
+                window.pin_current_rect()
+                window._prepare_preserve_for_nav()
+                self.assertTrue(window.open_image_from_path(str(second), focus_in_browser=True))
+                self.assertEqual(window._crop_state.snapshot.fixed, first_box)
+                self.assertEqual(window._crop_state.snapshot.carry, first_box)
+
+                window.overwrite_mode = True
+                ok, output_path = window.save_cropped(None)
+
+                self.assertTrue(ok, output_path)
+                self.assertEqual(Path(output_path).resolve(), second.resolve())
+                with expected, Image.open(second) as result:
+                    self.assertEqual(result.size, (5, 4))
+                    self.assertEqual(result.tobytes(), expected.tobytes())
+                    self.assertEqual(window.image.tobytes(), expected.tobytes())
+                self.assertTrue(window._crop_state.snapshot.fixed_mode)
+                self.assertEqual(window._crop_state.snapshot.fixed, CropBox(0, 0, 5, 4))
+            finally:
+                window.close()
