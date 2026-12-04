@@ -224,6 +224,22 @@ class CropStateTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_nudge_resume_keeps_user_hidden_overlay_hidden(self):
+        get_qapplication()
+        with temporary_directory() as root:
+            with patch.object(application, "__file__", str(root / "gazou_kiritori.py")):
+                window = application.CropperApp()
+            try:
+                with patch.object(window, "ensure_nudge_visibility") as ensure:
+                    window._panel_hidden_by_user = True
+                    window.label.resumeNudge.emit()
+                    ensure.assert_not_called()
+                    window._panel_hidden_by_user = False
+                    window.label.resumeNudge.emit()
+                    ensure.assert_called_once_with()
+            finally:
+                window.close()
+
     def test_original_fixed_carry_survives_orientation_and_output_matches_pixels(self):
         get_qapplication()
         with temporary_directory() as root:

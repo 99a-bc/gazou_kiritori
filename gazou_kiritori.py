@@ -2877,6 +2877,10 @@ class CropLabel(QtWidgets.QLabel):
     fixedDragMoved = QtCore.pyqtSignal(QtCore.QRect)
     fixedDragMoving = QtCore.pyqtSignal()
     emptyDraft = QtCore.pyqtSignal()
+    hideCropActions = QtCore.pyqtSignal()
+    resetNudgeCounters = QtCore.pyqtSignal()
+    suspendNudge = QtCore.pyqtSignal()
+    resumeNudge = QtCore.pyqtSignal()
 
     drag_rect_img = CropRectProjection("draft")
     fixed_crop_rect_img = CropRectProjection("fixed")
@@ -3087,10 +3091,9 @@ class CropLabel(QtWidgets.QLabel):
                     self._aspect_handle  = h
                     self._aspect_primary = None
 
-                    if hasattr(self.mainwin, "_hide_action_panel"):
-                        if hasattr(self, "_maybe_suspend_nudge_for_drag"):
-                            self._maybe_suspend_nudge_for_drag()
-                        self.mainwin._hide_action_panel()
+                    if not (self.fixed_crop_mode and self._moving_fixed_rect):
+                        self.suspendNudge.emit()
+                    self.hideCropActions.emit()
 
                     if getattr(self, "_aspect_lock", False):
                         h2 = self._resize_handle
@@ -3120,8 +3123,7 @@ class CropLabel(QtWidgets.QLabel):
                     iy - self.fixed_crop_rect_img.top()
                 )
                 self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
-                if hasattr(self.mainwin, "_hide_action_panel"):
-                    self.mainwin._hide_action_panel()
+                self.hideCropActions.emit()
                 event.accept()
                 return
         # =====★ ここまで =====
@@ -3142,12 +3144,9 @@ class CropLabel(QtWidgets.QLabel):
                 img_x, img_y = self.label_to_image_coords(pt.x(), pt.y())
                 self._drag_start_img = (img_x, img_y)
                 self._crop_state.edit_box(None)
-                if hasattr(self.mainwin, "_hide_action_panel"):
-                    self.mainwin._hide_action_panel()
+                self.hideCropActions.emit()
 
-            dlg = getattr(self.mainwin, "_nudge_overlay", None)
-            if dlg is not None and hasattr(dlg, "reset_counters"):
-                dlg.reset_counters()
+            self.resetNudgeCounters.emit()
 
             self._edge_lock_active = False
             self._edge_lock = {"left": False, "right": False, "top": False, "bottom": False}
@@ -3626,11 +3625,8 @@ class CropLabel(QtWidgets.QLabel):
                     x0, y0 = self.label_to_image_coords(pt.x(), pt.y())
                     self._drag_start_img = (x0, y0)
                     self._crop_state.edit_box(None)
-                    if hasattr(self.mainwin, "_hide_action_panel"):
-                        self.mainwin._hide_action_panel()
-                    dlg = getattr(self.mainwin, "_nudge_overlay", None)
-                    if dlg is not None and hasattr(dlg, "reset_counters"):
-                        dlg.reset_counters()
+                    self.hideCropActions.emit()
+                    self.resetNudgeCounters.emit()
 
                 img_x, img_y = self.label_to_image_coords(pt.x(), pt.y())
                 x1, y1 = self._drag_start_img
@@ -3733,20 +3729,6 @@ class CropLabel(QtWidgets.QLabel):
         except AttributeError:
             pt = event.pos()
 
-        def _resume_nudge():
-            mw = getattr(self, "mainwin", None) or self.window()
-            if not mw or not hasattr(mw, "ensure_nudge_visibility"):
-                return
-
-            # ★ 中ボタントグルで「パネル類を隠した」状態では Nudge を勝手に復帰させない
-            if getattr(mw, "_panel_hidden_by_user", False):
-                return
-
-            try:
-                mw.ensure_nudge_visibility()   # ← _suspend_nudge_overlay(False) は使わない
-            except Exception:
-                pass
-
         # === 右ボタン解放：ジェスチャ終了（フォルダ表示中でも有効） ===
         if (event.button() == QtCore.Qt.MouseButton.RightButton
             and getattr(self, "_gesture_in_progress", False)):
@@ -3796,14 +3778,10 @@ class CropLabel(QtWidgets.QLabel):
                 mods = QtCore.Qt.KeyboardModifier.NoModifier
 
             # ナビ実行（フォルダ/画像どちらでもサムネ行を移動 → メインに同期）
-            mw = getattr(self, "mainwin", None) or self.window()
+            navigate = getattr(self.mainwin, "navigate_from_gesture", None)
             try:
-                if mw and hasattr(mw, "navigate_from_gesture"):
-                    mw.navigate_from_gesture(direction=direction, modifiers=mods)
-                elif mw and hasattr(mw, "_move_thumb_focus"):
-                    mw._move_thumb_focus(+1 if direction > 0 else -1)
-                elif mw:
-                    (mw.show_next_image if direction > 0 else mw.show_prev_image)()
+                if navigate is not None:
+                    navigate(direction=direction, modifiers=mods)
             except Exception:
                 pass
 
@@ -3827,7 +3805,7 @@ class CropLabel(QtWidgets.QLabel):
 
             # プレースホルダ中は矢印、それ以外はクロスに戻す
             try:
-                if getattr(self.mainwin, "_placeholder_active", False):
+                if getattr(self.mainwin, "folder_placeholder_visible", False):
                     self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
                 else:
                     self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
@@ -3872,18 +3850,13 @@ class CropLabel(QtWidgets.QLabel):
 
                 # サイズが変わっていれば Nudge のカウンタをリセット
                 if size_changed:
-                    dlg = getattr(self.mainwin, "_nudge_overlay", None)
-                    if dlg is not None and hasattr(dlg, "reset_counters"):
-                        try:
-                            dlg.reset_counters()
-                        except Exception:
-                            pass
+                    self.resetNudgeCounters.emit()
 
                 # パネル＆Nudge再表示などの確定処理
                 self._finalize_adjust_interaction(pt)
 
                 # Nudge を復帰（寄せ直し＋再表示）
-                _resume_nudge()
+                self.resumeNudge.emit()
 
                 event.accept()
                 return
@@ -3905,7 +3878,7 @@ class CropLabel(QtWidgets.QLabel):
                 self._crop_state.remember_fixed()
 
                 # Nudge を復帰
-                _resume_nudge()
+                self.resumeNudge.emit()
 
                 event.accept()
                 return
@@ -3976,7 +3949,7 @@ class CropLabel(QtWidgets.QLabel):
             self._hovering_fixed_rect = bool(r and r.contains(pt))
 
             # Nudge を復帰
-            _resume_nudge()
+            self.resumeNudge.emit()
             return
 
         # --- 通常ドラッグの確定 ---
@@ -3993,7 +3966,7 @@ class CropLabel(QtWidgets.QLabel):
             self.update()
 
             # Nudge を復帰
-            _resume_nudge()
+            self.resumeNudge.emit()
             return
 
     def wheelEvent(self, event):
@@ -4012,12 +3985,10 @@ class CropLabel(QtWidgets.QLabel):
         # 左ボタン押下中にラベルへ入ってきたときの処理だが、
         # いまカーソルが微調整ダイアログ上なら何もしない（= ダイアログのドラッグを妨げない）
         if QtWidgets.QApplication.mouseButtons() & QtCore.Qt.MouseButton.LeftButton:
-            dlg = getattr(self.mainwin, "_nudge_overlay", None)
-            if dlg and dlg.isVisible():
-                gp = QtGui.QCursor.pos()  # グローバル座標
-                if dlg.geometry().contains(gp):
-                    super().enterEvent(event)
-                    return
+            hit_nudge = getattr(self.mainwin, "nudge_overlay_contains", None)
+            if hit_nudge is not None and hit_nudge(QtGui.QCursor.pos()):
+                super().enterEvent(event)
+                return
 
             # ここから従来の処理（開始点記録＋パネル隠す 等）
             pos = self.mapFromGlobal(QtGui.QCursor.pos())
@@ -4025,14 +3996,8 @@ class CropLabel(QtWidgets.QLabel):
             self._drag_start_img = (img_x0, img_y0)
             self._crop_state.edit_box(None)
 
-            try:
-                self.mainwin._hide_action_panel()
-            except Exception:
-                pass
-
-            dlg = getattr(self.mainwin, "_nudge_overlay", None) or getattr(self.mainwin, "_nudge_overlay", None)
-            if dlg is not None and hasattr(dlg, "reset_counters"):
-                dlg.reset_counters()
+            self.hideCropActions.emit()
+            self.resetNudgeCounters.emit()
 
             self.update()
 
@@ -4042,8 +4007,7 @@ class CropLabel(QtWidgets.QLabel):
         self._crop_state.edit_box(None)
         self._reset_drag_display()
         # ★ボタンも消す（固定枠モードなら _hide_action_panel 内で無視される）
-        if hasattr(self.mainwin, "_hide_action_panel"):
-            self.mainwin._hide_action_panel()
+        self.hideCropActions.emit()
 
     def _reset_drag_display(self):
         self.drag_rect = None
@@ -4374,17 +4338,6 @@ class CropLabel(QtWidgets.QLabel):
         x2, y2 = self.image_to_label_coords(self.fixed_crop_rect_img.left() + self.fixed_crop_rect_img.width(),
                                             self.fixed_crop_rect_img.top()  + self.fixed_crop_rect_img.height())
         return QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)) 
-
-    def _maybe_suspend_nudge_for_drag(self):
-        """ドラッグ中に微調整パネルを一時非表示にするかの判定。
-        固定モードの矩形移動中だけは隠さない。"""
-        mw = getattr(self, "mainwin", None) or self.window()
-        if not mw or not hasattr(mw, "_suspend_nudge_overlay"):
-            return
-        # ★例外：固定モードで矩形移動中は隠さない
-        if self.fixed_crop_mode and getattr(self, "_moving_fixed_rect", False):
-            return
-        mw._suspend_nudge_overlay(True)
 
     def _drag_rect_labelcoords(self) -> QtCore.QRect | None:
         if self.drag_rect_img is None:
@@ -6858,6 +6811,10 @@ class CropperApp(QtWidgets.QMainWindow):
         )
         self.label.fixedDragMoving.connect(self._reattach_crop_panels)
         self.label.emptyDraft.connect(self._clear_empty_crop_display)
+        self.label.hideCropActions.connect(self._hide_action_panel)
+        self.label.resetNudgeCounters.connect(self._reset_nudge_counters)
+        self.label.suspendNudge.connect(lambda: self._suspend_nudge_overlay(True))
+        self.label.resumeNudge.connect(self._resume_nudge_after_crop_input)
 
         # 制約メニュー（シンプル：32 / 64 だけ）
         constraint_menu = menubar.addMenu("スナップ単位")
@@ -12094,6 +12051,29 @@ class CropperApp(QtWidgets.QMainWindow):
         if getattr(self, "_crop_rect_img", None):
             self.update_crop_size_label(self._crop_rect_img, img_space=True)
             QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
+
+    @property
+    def folder_placeholder_visible(self):
+        return self._placeholder_active
+
+    def nudge_overlay_contains(self, point: QtCore.QPoint) -> bool:
+        overlay = getattr(self, "_nudge_overlay", None)
+        return bool(overlay and overlay.isVisible() and overlay.geometry().contains(point))
+
+    def _reset_nudge_counters(self):
+        overlay = getattr(self, "_nudge_overlay", None)
+        if overlay is not None:
+            try:
+                overlay.reset_counters()
+            except Exception:
+                pass
+
+    def _resume_nudge_after_crop_input(self):
+        if not self._panel_hidden_by_user:
+            try:
+                self.ensure_nudge_visibility()
+            except Exception:
+                pass
 
     def _reattach_crop_panels(self):
         self._action_panel_detached = False
