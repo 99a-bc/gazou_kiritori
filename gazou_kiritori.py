@@ -2895,7 +2895,6 @@ class CropLabel(QtWidgets.QLabel):
         self.drag_rect = None
         self.drag_origin = None
         self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
-        self.fixed_crop_mode = False
         self.fixed_crop_rect = None
         self.fixed_crop_size = None
         self.fixed_crop_drag_offset = None
@@ -4083,21 +4082,25 @@ class CropLabel(QtWidgets.QLabel):
         super().enterEvent(event)
 
     def clear_rubberBand(self):
-        self.drag_rect = None
-        self.drag_origin = None
-        self.drag_rect_img = None 
-        self.update()
+        self._crop_state.edit_box(None)
+        self._reset_drag_display()
         # ★ボタンも消す（固定枠モードなら _hide_action_panel 内で無視される）
         if hasattr(self.mainwin, "_hide_action_panel"):
             self.mainwin._hide_action_panel()
 
+    def _reset_drag_display(self):
+        self.drag_rect = None
+        self.drag_origin = None
+        self.update()
+
     def clear_fixed_crop(self):
-        self.fixed_crop_mode = False
+        self._crop_state.clear_fixed()
+        self._reset_fixed_display()
+
+    def _reset_fixed_display(self):
         self.fixed_crop_rect = None
         self.fixed_crop_size = None
         self.fixed_crop_drag_offset = None
-        self.fixed_crop_rect_img = None
-        self.fixed_crop_rect_img_base = None   # ★追加
         self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
         self._hovering_fixed_rect = False
         self.update()
@@ -4529,10 +4532,10 @@ class CropLabel(QtWidgets.QLabel):
         """
         固定切り出し枠を画像中央に配置し、ズーム・パン状態でも正しくラベル上に表示
         """
-        self.fixed_crop_mode = True
         self.fixed_crop_size = crop_size
 
         if self.mainwin.image is None:
+            self._crop_state.enable_fixed_mode()
             self.fixed_crop_rect = None
             self.update()
             return
@@ -4548,9 +4551,9 @@ class CropLabel(QtWidgets.QLabel):
         clipped = False
         if self._constrain_enabled():
             new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
-            if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-                self.mainwin.show_crop_clip_notice()
-        self.fixed_crop_rect_img = QtCore.QRect(new_rect)
+        self._crop_state.start_fixed(image_box(new_rect))
+        if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
+            self.mainwin.show_crop_clip_notice()
         try:
             self.fixed_crop_size = (int(self.fixed_crop_rect_img.width()), int(self.fixed_crop_rect_img.height()))
         except Exception:
@@ -12577,10 +12580,7 @@ class CropperApp(QtWidgets.QMainWindow):
         if on and not getattr(self.label, "fixed_crop_mode", False) and getattr(self.label, "drag_rect_img", None):
             r = QtCore.QRect(self.label.drag_rect_img)
 
-            self.label.fixed_crop_mode = True
-            self.label.fixed_crop_rect_img = QtCore.QRect(r)
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(r)
+            self._crop_state.lock_aspect(image_box(r))
             try:
                 self.label.fixed_crop_size = (r.width(), r.height())
             except Exception:
@@ -13780,12 +13780,7 @@ class CropperApp(QtWidgets.QMainWindow):
         lbl = self.label
         if getattr(lbl, "fixed_crop_mode", False):
             # 矩形を通常ドラッグ側へ引き継ぎ
-            if getattr(lbl, "fixed_crop_rect_img", None):
-                lbl.drag_rect_img = QtCore.QRect(lbl.fixed_crop_rect_img)
-                self._crop_rect_img = QtCore.QRect(lbl.drag_rect_img)
-            # 固定モード解除
-            lbl.fixed_crop_mode = False
-            lbl.fixed_crop_rect_img = None
+            self._crop_state.release_fixed(keep_selection=bool(lbl.fixed_crop_rect_img))
 
             # パネルを作り直し（通常モードとして）
             try:
@@ -14965,11 +14960,14 @@ class CropperApp(QtWidgets.QMainWindow):
         was_fixed = bool(getattr(self.label, "fixed_crop_mode", False))
 
         # 1) 矩形消去（固定/自由の両方）
-        try: self.label.clear_rubberBand()
+        self._crop_state.cancel()
+        try:
+            self.label._reset_drag_display()
+            if not was_fixed:
+                self._hide_action_panel()
         except Exception: pass
-        try: self.label.clear_fixed_crop()
+        try: self.label._reset_fixed_display()
         except Exception: pass
-        self._crop_rect_img = None
         self._crop_rect     = None
 
         # 2) 調整モードは確実にOFF

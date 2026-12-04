@@ -48,6 +48,28 @@ class CropState:
         if snapshot.fixed_mode and snapshot.fixed is not None:
             self.update(carry=snapshot.fixed)
 
+    def start_fixed(self, box: CropBox) -> None:
+        self.update(fixed_mode=True, fixed=box)
+
+    def enable_fixed_mode(self) -> None:
+        self.update(fixed_mode=True)
+
+    def lock_aspect(self, box: CropBox) -> None:
+        self.update(fixed_mode=True, fixed=box, draft=None, confirmed=box)
+
+    def release_fixed(self, *, keep_selection: bool) -> None:
+        if keep_selection:
+            box = self.snapshot.fixed
+            self.update(fixed_mode=False, fixed=None, draft=box, confirmed=box)
+        else:
+            self.update(fixed_mode=False, fixed=None)
+
+    def clear_fixed(self) -> None:
+        self.update(fixed_mode=False, fixed=None, carry=None)
+
+    def cancel(self) -> None:
+        self._snapshot = CropSnapshot()
+
     def apply_nudge(self, box: CropBox, *, fixed: bool) -> None:
         self.edit_box(box, fixed=fixed, confirm=True)
 

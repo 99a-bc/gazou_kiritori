@@ -152,6 +152,34 @@ class CropStateTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_cancel_after_unfix_clears_selection_but_retains_last_preview(self):
+        app = get_qapplication()
+        with temporary_directory() as root:
+            with patch.object(application, "__file__", str(root / "gazou_kiritori.py")):
+                window = application.CropperApp()
+            try:
+                image_path = root / "asymmetric.png"
+                with Image.new("RGB", (10, 8), "red") as source:
+                    source.putpixel((3, 3), (5, 20, 150))
+                    source.save(image_path)
+                self.assertTrue(window.open_image_from_path(str(image_path)))
+                window.label.drag_rect_img = QRect(2, 2, 5, 4)
+                window.pin_current_rect()
+                window.unfix_fixed_mode()
+                app.processEvents()
+                window.safe_update_preview(window._crop_rect_img)
+                preview = window.preview_label.pixmap().toImage()
+                self.assertFalse(preview.isNull())
+
+                window.on_action_cancel()
+                app.processEvents()
+
+                self.assertEqual(window._crop_state.snapshot, CropState().snapshot)
+                self.assertEqual(window.preview_label.pixmap().toImage(), preview)
+                self.assertIsNone(window._action_panel)
+            finally:
+                window.close()
+
     def test_original_fixed_carry_survives_orientation_and_output_matches_pixels(self):
         get_qapplication()
         with temporary_directory() as root:

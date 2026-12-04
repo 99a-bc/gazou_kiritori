@@ -58,6 +58,13 @@ class _CropRecordingImage:
         raise _StopAfterCrop("crop box recorded before save side effects")
 
 
+class _CropWindowState(SimpleNamespace):
+    _crop_rect_img = application.CropRectProjection("confirmed")
+
+    def __init__(self, label):
+        super().__init__(label=label, _crop_state=label._crop_state)
+
+
 class _CropLabelTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -482,7 +489,7 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
     def test_unfix_moves_current_fixed_rect_to_free_state(self) -> None:
         self.label.start_fixed_crop((4, 2))
         fixed_rect = QtCore.QRect(self.label.fixed_crop_rect_img)
-        fake_app = SimpleNamespace(label=self.label, _crop_rect_img=None)
+        fake_app = _CropWindowState(self.label)
 
         application.CropperApp.unfix_fixed_mode(fake_app)
 
@@ -495,7 +502,7 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
     def test_aspect_lock_promotes_free_rect_and_off_keeps_fixed_mode(self) -> None:
         free_rect = QtCore.QRect(1, 2, 6, 3)
         self.label.drag_rect_img = QtCore.QRect(free_rect)
-        fake_app = SimpleNamespace(label=self.label, _crop_rect_img=None)
+        fake_app = _CropWindowState(self.label)
 
         application.CropperApp.set_aspect_lock(fake_app, True)
 
