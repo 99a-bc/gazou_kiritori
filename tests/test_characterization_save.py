@@ -544,6 +544,30 @@ class FullImageSaveCharacterizationTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), original)
             self.assertEqual(source.stat().st_mtime_ns, updated_mtime)
 
+    def test_unknown_physical_generation_allows_read_and_separate_save(self):
+        for suffix, box in (("png", (2, 3, 10, 9)), ("jpg", (0, 0, 22, 16))):
+            with self.subTest(suffix=suffix), temporary_directory() as root:
+                source = root / f"photo.{suffix}"
+                with _pattern_image((22, 16)) as image:
+                    image.save(source)
+                with mock.patch.object(image_save.SourceGeneration, "capture", return_value=None):
+                    subject = self._editable_subject(source, root, overwrite=True)
+                original = source.read_bytes()
+                subject._crop_rect_img = QtCore.QRect(*box)
+
+                ok, message = subject.save_cropped(None)
+                self.assertFalse(ok, message)
+                self.assertIn("source generation", message)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(list(root.iterdir()), [source])
+
+                subject.save_folder = str(root / "separate")
+                ok, saved = subject.save_cropped(None)
+                self.assertTrue(ok, saved)
+                with Image.open(saved) as result:
+                    self.assertEqual(result.size, box[2:])
+                self.assertEqual(source.read_bytes(), original)
+
     def test_unchanged_jpeg_and_animated_webp_keep_bytes_above_snapshot_threshold(self):
         with temporary_directory() as root:
             jpeg = root / "sample.jpg"

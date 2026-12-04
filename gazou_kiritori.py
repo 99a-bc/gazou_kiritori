@@ -13492,7 +13492,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
                 # 画像を開く
                 source_generation = (
-                    SourceGeneration.capture(src)
+                    SourceGeneration.for_physical_path(src)
                     if overwrite and not is_zip_uri(src) else None
                 )
                 img = open_image_any(src)

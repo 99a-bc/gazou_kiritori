@@ -35,7 +35,7 @@ class CopySource:
 @dataclass(frozen=True)
 class SourceGeneration:
     path: Path
-    version: tuple[int, ...]
+    version: tuple[int, ...] | None
 
     @classmethod
     def capture(cls, path: str) -> "SourceGeneration | None":
@@ -45,7 +45,17 @@ class SourceGeneration:
         except OSError:
             return None
 
+    @classmethod
+    def for_physical_path(cls, path: str) -> "SourceGeneration":
+        absolute = os.path.abspath(path)
+        return cls.capture(absolute) or cls(Path(absolute), None)
+
     def verify(self, destination: Path, digest: bytes | None) -> None:
+        if self.version is None:
+            if _same_file(self.path, destination):
+                raise OSError(f"Could not verify the source generation for overwrite: {self.path}")
+            return
+
         try:
             observed = _version(destination.stat())
         except FileNotFoundError:

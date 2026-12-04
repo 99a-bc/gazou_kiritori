@@ -25,7 +25,7 @@ def read_editable_source(
     physical: bool,
     open_image: Callable[[str], Image.Image],
 ) -> EditableSource:
-    generation = SourceGeneration.capture(path) if physical else None
+    generation = SourceGeneration.for_physical_path(path) if physical else None
     captured = load_copy_source(path) if physical else None
     image, copy_source = captured if captured is not None else (open_image(path), None)
     return EditableSource(image, copy_source, generation)
