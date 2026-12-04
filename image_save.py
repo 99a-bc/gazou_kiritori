@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 import stat
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from PIL import Image, ImageOps
 
@@ -227,7 +229,7 @@ def _publish(temporary: Path, destination: Path, version: tuple[int, ...] | None
     if _destination_version(destination) != version:
         raise OSError(f"The output file changed during save: {destination}")
     if version is not None:
-        _replace_existing(temporary, destination)
+        _replace_existing(temporary, destination, version)
     elif os.name == "nt":
         # Windows rename refuses to replace a file created by a competing save.
         temporary.rename(destination)
@@ -235,14 +237,64 @@ def _publish(temporary: Path, destination: Path, version: tuple[int, ...] | None
         os.link(temporary, destination)
 
 
-def _replace_existing(temporary: Path, destination: Path) -> None:
+def _replace_existing(temporary: Path, destination: Path, version: tuple[int, ...]) -> None:
     if os.name != "nt":
         shutil.copymode(destination, temporary, follow_symlinks=False)
         temporary.replace(destination)
         return
 
-    # Windows merges destination metadata (including the DACL and streams)
-    # into the replacement. Do not use a flag that ignores merge failures.
+    # Keep the recovery path beside the destination with a non-image suffix.
+    # ReplaceFileW needs an unused path so it can move the original there.
+    while True:
+        backup = destination.with_name(f".gazou-recovery-{uuid4().hex}.bak")
+        try:
+            backup.lstat()
+        except FileNotFoundError:
+            break
+    try:
+        _call_windows_replace(temporary, destination, backup)
+    except OSError as error:
+        try:
+            restored = _restore_windows_backup(backup, destination, version)
+        except OSError as observation_error:
+            raise OSError(
+                f"{error}; could not confirm recovery: {observation_error}. "
+                f"Inspect original path {destination} and recovery path {backup}."
+            ) from error
+        if restored:
+            raise
+        raise OSError(
+            f"{error}; original could not be restored safely. "
+            f"Inspect original path {destination} and recovery path {backup}."
+        ) from error
+
+    # Publication succeeded. Clean up only the backup we can identify as the
+    # previous destination. Cleanup failure does not invalidate the output.
+    try:
+        if _destination_version(backup) != version:
+            raise OSError("unexpected backup identity")
+        backup.unlink()
+    except OSError as error:
+        logging.getLogger(__name__).warning(
+            "Image saved to %s; could not remove recovery file %s: %s",
+            destination, backup, error,
+        )
+
+
+def _restore_windows_backup(backup: Path, destination: Path, version: tuple[int, ...]) -> bool:
+    backup_version = _destination_version(backup)
+    destination_version = _destination_version(destination)
+    if backup_version is None:
+        return destination_version == version
+    if backup_version != version or destination_version is not None:
+        return False
+    # On Windows rename fails if another writer has claimed the path.
+    backup.rename(destination)
+    return True
+
+
+def _call_windows_replace(temporary: Path, destination: Path, backup: Path) -> None:
+    # Keep Windows' metadata merge (DACL, streams) and report merge failures.
     import ctypes
     from ctypes import wintypes
 
@@ -252,7 +304,10 @@ def _replace_existing(temporary: Path, destination: Path) -> None:
         wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID,
     ]
     replace.restype = wintypes.BOOL
-    if not replace(os.path.abspath(destination), os.path.abspath(temporary), None, 0, None, None):
+    if not replace(
+        os.path.abspath(destination), os.path.abspath(temporary), os.path.abspath(backup),
+        0, None, None,
+    ):
         raise ctypes.WinError(ctypes.get_last_error())
 
 

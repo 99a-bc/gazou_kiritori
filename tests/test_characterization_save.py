@@ -1384,6 +1384,85 @@ class SaveCollisionAndFailureCharacterizationTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(list(root.iterdir()), [path])
 
+    @unittest.skipUnless(os.name == "nt", "Windows ReplaceFileW failure states")
+    def test_windows_replace_errors_keep_or_restore_the_original(self):
+        import ctypes
+
+        for code in (32, 1175, 1176, 1177):
+            with self.subTest(code=code), temporary_directory() as root:
+                destination = root / "photo.png"
+                with _pattern_image((12, 8)) as original, Image.new("RGB", (4, 3)) as crop:
+                    original.save(destination)
+                    original_bytes = destination.read_bytes()
+
+                    def partial_replace(target, replacement, backup, *_):
+                        if code == 1177 and backup is not None:
+                            Path(target).rename(backup)
+                        elif code in (1176, 1177) and backup is None:
+                            Path(target).unlink()
+                        self.assertTrue(Path(replacement).is_file())
+                        ctypes.set_last_error(code)
+                        return False
+
+                    replace = mock.Mock(side_effect=partial_replace)
+                    with mock.patch.object(ctypes, "WinDLL", return_value=SimpleNamespace(ReplaceFileW=replace)):
+                        with self.assertRaises(OSError) as raised:
+                            image_save.save_encoded_image(crop, destination, overwrite=True)
+                    self.assertEqual(raised.exception.winerror, code)
+                    self.assertEqual(destination.read_bytes(), original_bytes)
+                    self.assertEqual(list(root.iterdir()), [destination])
+
+    @unittest.skipUnless(os.name == "nt", "Windows ReplaceFileW failure states")
+    def test_windows_recovery_retains_backup_if_external_output_has_claimed_path(self):
+        import ctypes
+
+        with temporary_directory() as root, _pattern_image((12, 8)) as original:
+            destination = root / "photo.png"
+            original.save(destination)
+            original_bytes = destination.read_bytes()
+            external_bytes = b"concurrent writer"
+
+            def partial_replace(target, replacement, backup, *_):
+                target = Path(target)
+                target.rename(backup)
+                target.write_bytes(external_bytes)
+                ctypes.set_last_error(1177)
+                return False
+
+            replace = mock.Mock(side_effect=partial_replace)
+            with mock.patch.object(ctypes, "WinDLL", return_value=SimpleNamespace(ReplaceFileW=replace)):
+                with self.assertRaises(OSError) as raised:
+                    image_save.save_encoded_image(original, destination, overwrite=True)
+            backup = Path(replace.call_args.args[2])
+            self.assertEqual(destination.read_bytes(), external_bytes)
+            self.assertEqual(backup.read_bytes(), original_bytes)
+            self.assertIn(str(backup), str(raised.exception))
+            self.assertFalse(application.is_image_name(backup.name))
+            self.assertEqual(set(root.iterdir()), {destination, backup})
+
+    @unittest.skipUnless(os.name == "nt", "Windows ReplaceFileW cleanup")
+    def test_windows_backup_cleanup_failure_preserves_published_image_and_backup(self):
+        unlink = Path.unlink
+
+        def refuse_backup_unlink(path, *args, **kwargs):
+            if path.suffix == ".bak":
+                raise PermissionError("cannot remove recovery file")
+            return unlink(path, *args, **kwargs)
+
+        with temporary_directory() as root, _pattern_image((12, 8)) as original:
+            destination = root / "photo.png"
+            original.save(destination)
+            original_bytes = destination.read_bytes()
+            with original.crop((1, 1, 5, 4)) as crop:
+                with mock.patch.object(Path, "unlink", refuse_backup_unlink):
+                    with self.assertLogs("image_save", "WARNING") as logged:
+                        image_save.save_encoded_image(crop, destination, overwrite=True)
+                _assert_same_pixels(self, destination, crop, expected_format="PNG")
+            backup, = root.glob(".gazou-recovery-*.bak")
+            self.assertEqual(backup.read_bytes(), original_bytes)
+            self.assertIn(str(backup), logged.output[0])
+            self.assertEqual(set(root.iterdir()), {destination, backup})
+
     def test_linked_output_is_not_replaced_or_written_through(self):
         with temporary_directory() as root, _pattern_image((7, 5)) as image:
             original = root / "original.png"
