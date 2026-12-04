@@ -26,12 +26,16 @@ class CropState:
     def snapshot(self) -> CropSnapshot:
         return self._snapshot
 
-    def update(self, **changes) -> None:
+    def _publish(self, **changes) -> None:
         """Publish one transition without mutating previous snapshots."""
         self._snapshot = replace(self._snapshot, **changes)
 
+    def restore_projection(self, field: str, value: CropBox | bool | None) -> None:
+        """Compatibility for callers initializing an existing QRect projection."""
+        self._publish(**{field: value})
+
     def pin(self, box: CropBox) -> None:
-        self.update(fixed_mode=True, fixed=box, carry=box, confirmed=box)
+        self._publish(fixed_mode=True, fixed=box, carry=box, confirmed=box)
 
     def edit_box(
         self, box: CropBox | None, *, fixed: bool = False, confirm: bool = False,
@@ -43,37 +47,37 @@ class CropState:
             changes["confirmed"] = box
         if remember:
             changes["carry"] = box
-        self.update(**changes)
+        self._publish(**changes)
 
     def confirm_selection(self, box: CropBox | None) -> None:
-        self.update(confirmed=box)
+        self._publish(confirmed=box)
 
     def remember_fixed(self) -> None:
         snapshot = self.snapshot
         if snapshot.fixed_mode and snapshot.fixed is not None:
-            self.update(carry=snapshot.fixed)
+            self._publish(carry=snapshot.fixed)
 
     def start_fixed(self, box: CropBox) -> None:
-        self.update(fixed_mode=True, fixed=box)
+        self._publish(fixed_mode=True, fixed=box)
 
     def enable_fixed_mode(self) -> None:
-        self.update(fixed_mode=True)
+        self._publish(fixed_mode=True)
 
     def lock_aspect(self, box: CropBox) -> None:
-        self.update(fixed_mode=True, fixed=box, draft=None, confirmed=box)
+        self._publish(fixed_mode=True, fixed=box, draft=None, confirmed=box)
 
     def release_fixed(self, *, keep_selection: bool) -> None:
         if keep_selection:
             box = self.snapshot.fixed
-            self.update(fixed_mode=False, fixed=None, draft=box, confirmed=box)
+            self._publish(fixed_mode=False, fixed=None, draft=box, confirmed=box)
         else:
-            self.update(fixed_mode=False, fixed=None)
+            self._publish(fixed_mode=False, fixed=None)
 
     def clear_fixed(self) -> None:
-        self.update(fixed_mode=False, fixed=None, carry=None)
+        self._publish(fixed_mode=False, fixed=None, carry=None)
 
     def leave_fixed_mode(self) -> None:
-        self.update(fixed_mode=False, fixed=None)
+        self._publish(fixed_mode=False, fixed=None)
 
     def cancel(self) -> None:
         self._snapshot = CropSnapshot()
@@ -82,27 +86,27 @@ class CropState:
         """Restore a saved image-space selection without applying edit constraints again."""
         if fixed:
             if remember:
-                self.update(fixed_mode=True, fixed=box, carry=box)
+                self._publish(fixed_mode=True, fixed=box, carry=box)
             else:
-                self.update(fixed_mode=True, fixed=box)
+                self._publish(fixed_mode=True, fixed=box)
         else:
-            self.update(draft=box, confirmed=box)
+            self._publish(draft=box, confirmed=box)
 
     def cover_new_image(self, box: CropBox) -> None:
         """Cover an image trimmed by a pixel operation while keeping navigation carry."""
         if self.snapshot.fixed_mode:
-            self.update(fixed=box, draft=None, confirmed=box)
+            self._publish(fixed=box, draft=None, confirmed=box)
         else:
-            self.update(draft=box, fixed=None, confirmed=box)
+            self._publish(draft=box, fixed=None, confirmed=box)
 
     def apply_nudge(self, box: CropBox, *, fixed: bool) -> None:
         self.edit_box(box, fixed=fixed, confirm=True)
 
     def confirm_adjustment(self, box: CropBox, *, fixed: bool) -> None:
         if fixed:
-            self.update(confirmed=box, carry=box)
+            self._publish(confirmed=box, carry=box)
         else:
-            self.update(confirmed=box)
+            self._publish(confirmed=box)
 
     def transform_current(self, operation: CropTransform, image_size: tuple[int, int]) -> None:
         """Transform the current selection while preserving the next-image reference."""
@@ -110,7 +114,7 @@ class CropState:
         if fixed is not None:
             fixed = fixed.transformed(operation, image_size)
         if fixed is not None:
-            self.update(fixed=fixed, draft=None, confirmed=fixed)
+            self._publish(fixed=fixed, draft=None, confirmed=fixed)
             return
 
         draft = self.snapshot.draft
@@ -119,4 +123,4 @@ class CropState:
         confirmed = draft
         if confirmed is None and self.snapshot.confirmed is not None:
             confirmed = self.snapshot.confirmed.transformed(operation, image_size)
-        self.update(fixed=None, draft=draft, confirmed=confirmed)
+        self._publish(fixed=None, draft=draft, confirmed=confirmed)

@@ -52,6 +52,14 @@ class CropBox:
             min(width, self.right), min(height, self.bottom),
         )
 
+    def fitted_inside(self, bounds: "CropBox") -> tuple["CropBox", bool]:
+        """Move an existing selection into bounds, then trim any excess."""
+        if self.left == self.right and self.top == self.bottom:
+            return self, False
+        left, right, clipped_x = _fit_axis(self.left, self.right, bounds.left, bounds.right)
+        top, bottom, clipped_y = _fit_axis(self.top, self.bottom, bounds.top, bounds.bottom)
+        return CropBox(left, top, right, bottom), clipped_x or clipped_y
+
     def as_tuple(self) -> tuple[int, int, int, int]:
         return self.left, self.top, self.right, self.bottom
 
@@ -73,3 +81,13 @@ class CropBox:
         if operation == "rot_right_90":
             return CropBox(height - bottom, left, height - top, right)
         raise ValueError(f"Unknown crop transform: {operation}")
+
+
+def _fit_axis(start: int, end: int, lower: int, upper: int) -> tuple[int, int, bool]:
+    shift = max(0, lower - start)
+    start, end = start + shift, end + shift
+    shift = max(0, end - upper)
+    start, end = start - shift, end - shift
+    fitted_start, fitted_end = max(start, lower), min(end, upper)
+    clipped = (fitted_start, fitted_end) != (start, end)
+    return fitted_start, max(fitted_end, fitted_start + 1), clipped

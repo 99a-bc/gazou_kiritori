@@ -27,4 +27,4 @@ class CropRectProjection:
         return image_qrect(getattr(widget._crop_state.snapshot, self.field))
 
     def __set__(self, widget, rect: QRect | None) -> None:
-        widget._crop_state.update(**{self.field: image_box(rect)})
+        widget._crop_state.restore_projection(self.field, image_box(rect))

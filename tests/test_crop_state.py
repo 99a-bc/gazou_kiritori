@@ -18,11 +18,13 @@ class CropStateTests(unittest.TestCase):
         state = CropState()
         free = CropBox.from_size(-3, 2, 8, 5)
         draft = CropBox.from_size(-2, 3, 12, 4)
-        state.update(confirmed=free, draft=draft)
+        state.confirm_selection(free)
+        state.edit_box(draft)
         before = state.snapshot
         carry = CropBox.from_size(2, 8, 1, 10)
         fixed = CropBox.from_size(7, 1, 10, 1)
-        state.update(carry=carry, fixed=fixed, fixed_mode=True)
+        state.restore_selection(carry, fixed=True, remember=True)
+        state.edit_box(fixed, fixed=True)
         active = state.snapshot
         self.assertEqual(before.selection_for_save(), free)
         self.assertIsNone(before.carry)
@@ -30,7 +32,7 @@ class CropStateTests(unittest.TestCase):
         self.assertEqual(active.draft, draft)
         self.assertEqual(active.carry, carry)
         self.assertEqual(free.clipped_to_image(10, 10).as_tuple(), (0, 2, 5, 7))
-        state.update(fixed=None, fixed_mode=False)
+        state.leave_fixed_mode()
         self.assertEqual(state.snapshot.selection_for_save(), free)
         self.assertEqual(active.selection_for_save(), fixed)
 

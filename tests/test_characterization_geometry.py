@@ -224,6 +224,26 @@ class CropLabelGeometryCharacterizationTests(_CropLabelTestCase):
         self.assertRect(oversized, (0, 0, 10, 8))
         self.assertTrue(clipped)
 
+    def test_image_bounds_fit_preserves_legacy_null_and_one_pixel_edges(self):
+        for (x, y, width, height), expected, did_clip in (
+            ((-5, 11, 0, 0), (-5, 11, 0, 0), False),
+            ((10, 8, 1, 1), (9, 7, 1, 1), False),
+            ((3, 4, 0, 5), (3, 3, 1, 5), False),
+            ((3, 4, -2, 1), (3, 4, 1, 1), False),
+            ((-4, 1, 16, 1), (0, 1, 10, 1), True),
+        ):
+            with self.subTest(rect=(x, y, width, height)):
+                box = CropBox.from_size(x, y, width, height)
+                self.assertEqual(
+                    box.fitted_inside(CropBox(0, 0, 10, 8)),
+                    (CropBox.from_size(*expected), did_clip),
+                )
+                fitted, clipped = self.label._adjust_existing_rect_into_image(
+                    QtCore.QRect(x, y, width, height),
+                )
+                self.assertRect(fitted, expected)
+                self.assertEqual(clipped, did_clip)
+
     def test_free_edge_resize_changes_width_and_height_independently(self) -> None:
         self.mainwin.constrain_crop_to_image = True
         width_change = self.label._clamp_edge_resize_rect(

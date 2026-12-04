@@ -2884,7 +2884,7 @@ class CropLabel(QtWidgets.QLabel):
 
     @fixed_crop_mode.setter
     def fixed_crop_mode(self, enabled):
-        self._crop_state.update(fixed_mode=bool(enabled))
+        self._crop_state.restore_projection("fixed_mode", bool(enabled))
 
     def __init__(self, mainwin, *, crop_state=None):
         super().__init__(mainwin)
@@ -4217,49 +4217,8 @@ class CropLabel(QtWidgets.QLabel):
         if bounds is None:
             return QtCore.QRect(rect), False
 
-        r = QtCore.QRect(rect)
-        if r.isNull():
-            return QtCore.QRect(r), False
-
-        left = int(r.left())
-        top = int(r.top())
-        right = int(r.right())
-        bottom = int(r.bottom())
-
-        # まずサイズ維持でスライド吸収
-        if left < bounds.left():
-            shift = bounds.left() - left
-            left += shift
-            right += shift
-        if right > bounds.right():
-            shift = right - bounds.right()
-            left -= shift
-            right -= shift
-        if top < bounds.top():
-            shift = bounds.top() - top
-            top += shift
-            bottom += shift
-        if bottom > bounds.bottom():
-            shift = bottom - bounds.bottom()
-            top -= shift
-            bottom -= shift
-
-        # それでも入らない分だけ最後にクリップ
-        clipped = False
-        new_left = max(left, bounds.left())
-        new_top = max(top, bounds.top())
-        new_right = min(right, bounds.right())
-        new_bottom = min(bottom, bounds.bottom())
-        if (new_left, new_top, new_right, new_bottom) != (left, top, right, bottom):
-            clipped = True
-
-        if new_right < new_left:
-            new_right = new_left
-        if new_bottom < new_top:
-            new_bottom = new_top
-
-        nr = QtCore.QRect(QtCore.QPoint(int(new_left), int(new_top)), QtCore.QPoint(int(new_right), int(new_bottom)))
-        return nr, clipped
+        box, clipped = image_box(rect).fitted_inside(image_box(bounds))
+        return image_qrect(box), clipped
 
     def _effective_resize_handle_from_cross(
         self,
