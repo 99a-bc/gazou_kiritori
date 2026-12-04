@@ -2873,6 +2873,10 @@ class CropLabel(QtWidgets.QLabel):
     fixedSelectionMade = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
     movedRect = QtCore.pyqtSignal(QtCore.QRect)
     adjustmentFinished = QtCore.pyqtSignal(QtCore.QRect, bool)
+    selectionTranslated = QtCore.pyqtSignal(QtCore.QRect, bool)
+    fixedDragMoved = QtCore.pyqtSignal(QtCore.QRect)
+    fixedDragMoving = QtCore.pyqtSignal()
+    emptyDraft = QtCore.pyqtSignal()
 
     drag_rect_img = CropRectProjection("draft")
     fixed_crop_rect_img = CropRectProjection("fixed")
@@ -3425,18 +3429,10 @@ class CropLabel(QtWidgets.QLabel):
 
             # ★ 固定枠をドラッグしたら、ActionPanel/Nudge の手動配置(=detached)を解除して
             #    以降の矢印キー移動で再び追従させる
-            try:
-                self.mainwin._action_panel_detached = False
-                self.mainwin._nudge_detached = False
-            except Exception:
-                pass
+            self.fixedDragMoving.emit()
 
             ix, iy = self.label_to_image_coords(pt.x(), pt.y())
             dx, dy = self._move_anchor_img or (0, 0)
-
-            img = getattr(self.mainwin, "image", None)
-            iw = getattr(img, "width",  0) or 0
-            ih = getattr(img, "height", 0) or 0
 
             r = QtCore.QRect(self.fixed_crop_rect_img)
             w, h = r.width(), r.height()
@@ -3458,41 +3454,7 @@ class CropLabel(QtWidgets.QLabel):
                 abs(x2 - x1) + 1, abs(y2 - y1) + 1
             )
 
-            # ラベル矩形も同期（描画・他UIの参照用）
-            try:
-                self.mainwin._crop_rect = QtCore.QRect(r_lbl)
-            except Exception:
-                pass
-
-            # ActionPanel は再生成せず位置だけ
-            panel = getattr(self.mainwin, "_action_panel", None)
-            if panel and panel.isVisible():
-                try:
-                    panel.move(self.mainwin._compute_action_panel_pos(r_lbl, True))
-                except Exception:
-                    pass
-
-            # Nudge は新旧ヘルパ互換で位置合わせ
-            ov = getattr(self.mainwin, "_nudge_overlay", None)
-            if ov and ov.isVisible():
-                gap = getattr(self.mainwin, "nudge_gap_px", 8)
-                try:
-                    if hasattr(self.mainwin, "_position_nudge_overlay_above_action"):
-                        self.mainwin._position_nudge_overlay_above_action(ov, gap=gap)
-                    else:
-                        self.mainwin._position_nudge_overlay(ov, gap=gap)
-                except Exception:
-                    pass
-
-            if hasattr(self.mainwin, "update_crop_size_label"):
-                self.mainwin.update_crop_size_label(self.mainwin._crop_rect_img, img_space=True)
-            if hasattr(self.mainwin, "safe_update_preview"):
-                QtCore.QTimer.singleShot(
-                    0,
-                    lambda: self.mainwin.safe_update_preview(self.mainwin._crop_rect_img)
-                )
-            elif hasattr(self.mainwin, "_schedule_preview"):
-                self.mainwin._schedule_preview(self.mainwin._crop_rect_img)
+            self.fixedDragMoved.emit(r_lbl)
 
             self.update()
             return
@@ -3694,13 +3656,8 @@ class CropLabel(QtWidgets.QLabel):
                     rect = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
                     self.movedRect.emit(rect)
                 else:
-                    try:
-                        self.mainwin._crop_rect = None
-                    except Exception:
-                        pass
                     self._crop_state.confirm_selection(None)
-                    if hasattr(self.mainwin, "update_crop_size_label"):
-                        self.mainwin.update_crop_size_label(None)
+                    self.emptyDraft.emit()
 
         #  固定モードのホバーでカーソル更新 ===
         try:
@@ -4667,7 +4624,7 @@ class CropLabel(QtWidgets.QLabel):
                     if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                         self.mainwin.show_crop_clip_notice()
 
-        # --- 矢印キーで何か動かした場合のみ、こちら側でUI同期（シグナルは出さない） ---
+        # 矢印による移動は従来の矩形確定Signalを発行しない。
         if moved and rect is not None:
             # 1) メイン側の“現在の矩形（画像座標）”を同期
             self._crop_state.edit_box(image_box(rect), fixed=is_fixed, confirm=True)
@@ -4678,62 +4635,7 @@ class CropLabel(QtWidgets.QLabel):
             label_rect = QtCore.QRect(min(x1, x2), min(y1, y2),
                                     abs(x2 - x1) + 1, abs(y2 - y1) + 1)
 
-            # 3) 内部のラベル矩形も保持（描画側が参照する場合の保険）
-            try:
-                self.mainwin._crop_rect = QtCore.QRect(label_rect)
-            except Exception:
-                pass
-
-            # 4) 保存パネル(ActionPanel)は再生成せず位置だけ更新
-            panel = getattr(self.mainwin, "_action_panel", None)
-            if (
-                panel
-                and panel.isVisible()
-                and not getattr(self.mainwin, "_action_panel_detached", False)
-            ):
-                try:
-                    panel.move(self.mainwin._compute_action_panel_pos(label_rect, is_fixed))
-                except Exception:
-                    pass
-
-            # 5) 微調整パネル(MovableNudgePanel)は「自動追従モード」のときだけ再配置
-            ov = getattr(self.mainwin, "_nudge_overlay", None)
-            if (
-                ov
-                and ov.isVisible()
-                and not getattr(self.mainwin, "_nudge_detached", False)
-            ):
-                try:
-                    gap = getattr(self.mainwin, "nudge_gap_px", 4)
-                    if hasattr(self.mainwin, "_position_nudge_overlay_above_action"):
-                        # ActionPanel に吸着（内部でグローバル座標化＆画面端クランプ）
-                        self.mainwin._position_nudge_overlay_above_action(ov, gap)
-                    else:
-                        # フォールバック（万一ヘルパが無い場合のみ）
-                        if panel and panel.isVisible():
-                            ag = panel.frameGeometry()
-                            ov.move(QtCore.QPoint(ag.left(), ag.top() - ov.height() - gap))
-                        else:
-                            anchor = self.mapToGlobal(QtCore.QPoint(label_rect.right(), label_rect.top()))
-                            x = anchor.x() - ov.width() + 4
-                            y = anchor.y() - ov.height() - gap
-                            ov.move(QtCore.QPoint(x, y))
-                except Exception:
-                    pass
-
-            # 6) サイズ表示・プレビュー更新（画像外OK。必要に応じてクリップは内部で）
-            try:
-                if hasattr(self.mainwin, "update_crop_size_label"):
-                    self.mainwin.update_crop_size_label(self.mainwin._crop_rect_img, img_space=True)
-            except Exception:
-                pass
-            try:
-                if hasattr(self.mainwin, "safe_update_preview"):
-                    QtCore.QTimer.singleShot(0, lambda: self.mainwin.safe_update_preview(self.mainwin._crop_rect_img))
-                elif hasattr(self.mainwin, "_schedule_preview"):
-                    self.mainwin._schedule_preview(self.mainwin._crop_rect_img)
-            except Exception:
-                pass
+            self.selectionTranslated.emit(label_rect, is_fixed)
 
             # 7) 自分で描画更新して終了（イベントはここで止める）
             self.update()
@@ -6950,6 +6852,12 @@ class CropperApp(QtWidgets.QMainWindow):
         self.label.fixedSelectionMade.connect(self.on_fixed_crop_move)
         self.label.movedRect.connect(self.on_crop_rect_moved)
         self.label.adjustmentFinished.connect(self._on_label_adjustment_finished)
+        self.label.selectionTranslated.connect(self._track_translated_crop)
+        self.label.fixedDragMoved.connect(
+            lambda rect: self._track_translated_crop(rect, True, dragging=True),
+        )
+        self.label.fixedDragMoving.connect(self._reattach_crop_panels)
+        self.label.emptyDraft.connect(self._clear_empty_crop_display)
 
         # 制約メニュー（シンプル：32 / 64 だけ）
         constraint_menu = menubar.addMenu("スナップ単位")
@@ -12186,6 +12094,37 @@ class CropperApp(QtWidgets.QMainWindow):
         if getattr(self, "_crop_rect_img", None):
             self.update_crop_size_label(self._crop_rect_img, img_space=True)
             QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
+
+    def _reattach_crop_panels(self):
+        self._action_panel_detached = False
+        self._nudge_detached = False
+
+    def _clear_empty_crop_display(self):
+        self._crop_rect = None
+        self.update_crop_size_label(None)
+
+    def _track_translated_crop(self, label_rect: QtCore.QRect, is_fixed: bool, *, dragging=False):
+        self._crop_rect = QtCore.QRect(label_rect)
+        panel = self._action_panel
+        if panel and panel.isVisible() and (dragging or not self._action_panel_detached):
+            try:
+                panel.move(self._compute_action_panel_pos(label_rect, is_fixed))
+            except Exception:
+                pass
+
+        overlay = getattr(self, "_nudge_overlay", None)
+        if overlay and overlay.isVisible() and (dragging or not self._nudge_detached):
+            try:
+                gap = getattr(self, "nudge_gap_px", 8 if dragging else 4)
+                self._position_nudge_overlay_above_action(overlay, gap=gap)
+            except Exception:
+                pass
+
+        try:
+            self.update_crop_size_label(self._crop_rect_img, img_space=True)
+        except Exception:
+            pass
+        QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
 
     def _on_label_adjustment_finished(self, label_rect: QtCore.QRect, is_fixed: bool) -> None:
         self.update_crop_size_label(self._crop_rect_img, img_space=True)

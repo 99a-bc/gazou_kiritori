@@ -2,6 +2,7 @@
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import gazou_kiritori as application
@@ -179,6 +180,47 @@ class CropStateTests(unittest.TestCase):
                 self.assertEqual(window._crop_state.snapshot, CropState().snapshot)
                 self.assertEqual(window.preview_label.pixmap().toImage(), preview)
                 self.assertIsNone(window._action_panel)
+            finally:
+                window.close()
+
+    def test_translation_keeps_detached_panels_until_a_fixed_drag_reattaches_them(self):
+        app = get_qapplication()
+        with temporary_directory() as root:
+            with patch.object(application, "__file__", str(root / "gazou_kiritori.py")):
+                window = application.CropperApp()
+            try:
+                events = []
+                panel = SimpleNamespace(
+                    isVisible=lambda: True, move=lambda _pos: events.append("panel"),
+                )
+                overlay = SimpleNamespace(isVisible=lambda: True)
+                window._action_panel_detached = True
+                window._nudge_detached = True
+                rect = QRect(1, 2, 5, 4)
+                window._crop_state.edit_box(CropBox.from_size(*rect.getRect()), fixed=True, confirm=True)
+                with (
+                    patch.object(window, "_action_panel", panel),
+                    patch.object(window, "_nudge_overlay", overlay, create=True),
+                    patch.object(window, "_compute_action_panel_pos", return_value=QPoint(4, 5)),
+                    patch.object(window, "_position_nudge_overlay_above_action",
+                                 side_effect=lambda *_a, **_k: events.append("nudge")),
+                    patch.object(window, "update_crop_size_label",
+                                 side_effect=lambda *_a, **_k: events.append("size")),
+                    patch.object(window, "safe_update_preview",
+                                 side_effect=lambda _r: events.append("preview")),
+                ):
+                    window.label.selectionTranslated.emit(rect, True)
+                    self.assertEqual(events, ["size"])
+                    app.processEvents()
+                    self.assertEqual(events, ["size", "preview"])
+                    events.clear()
+                    window.label.fixedDragMoving.emit()
+                    window.label.fixedDragMoved.emit(rect)
+                    self.assertFalse(window._action_panel_detached)
+                    self.assertFalse(window._nudge_detached)
+                    self.assertEqual(events, ["panel", "nudge", "size"])
+                    app.processEvents()
+                    self.assertEqual(events, ["panel", "nudge", "size", "preview"])
             finally:
                 window.close()
 
