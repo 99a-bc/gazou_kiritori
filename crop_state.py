@@ -33,11 +33,16 @@ class CropState:
     def pin(self, box: CropBox) -> None:
         self.update(fixed_mode=True, fixed=box, carry=box, confirmed=box)
 
-    def edit_box(self, box: CropBox | None, *, fixed: bool = False, confirm: bool = False) -> None:
+    def edit_box(
+        self, box: CropBox | None, *, fixed: bool = False, confirm: bool = False,
+        remember: bool = False,
+    ) -> None:
         """Publish an edit candidate and optionally advance the confirmed selection."""
         changes = {"fixed" if fixed else "draft": box}
         if confirm:
             changes["confirmed"] = box
+        if remember:
+            changes["carry"] = box
         self.update(**changes)
 
     def confirm_selection(self, box: CropBox | None) -> None:
@@ -66,6 +71,9 @@ class CropState:
 
     def clear_fixed(self) -> None:
         self.update(fixed_mode=False, fixed=None, carry=None)
+
+    def leave_fixed_mode(self) -> None:
+        self.update(fixed_mode=False, fixed=None)
 
     def cancel(self) -> None:
         self._snapshot = CropSnapshot()

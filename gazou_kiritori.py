@@ -7069,10 +7069,11 @@ class CropperApp(QtWidgets.QMainWindow):
         def _apply_current_multiple_to_dragrect():
             if self.multiple_lock_enabled and getattr(self.label, "drag_rect_img", None) is not None:
                 r = self.label.drag_rect_img
-                self.label.drag_rect_img = self.label._apply_multiple_and_keep_inside(
+                rect = self.label._apply_multiple_and_keep_inside(
                     r.left(), r.top(), r.right(), r.bottom(),
                     self.multiple_w, self.multiple_h
                 )
+                self._crop_state.edit_box(image_box(rect))
                 self.label.update()
 
         def _reset_edge_lock_state():
@@ -12279,7 +12280,7 @@ class CropperApp(QtWidgets.QMainWindow):
         # ★ ここが重要：画像座標は round-trip せず drag_rect_img をそのまま使う
         img_rect = getattr(self.label, "drag_rect_img", None)
         if img_rect is not None:
-            self._crop_rect_img = QtCore.QRect(img_rect)
+            self._crop_state.confirm_selection(image_box(img_rect))
             if bool(getattr(self, "constrain_crop_to_image", False)):
                 try:
                     self._apply_current_crop_constrain(notify=False)
@@ -12290,8 +12291,9 @@ class CropperApp(QtWidgets.QMainWindow):
             gx1, gy1 = self.label.label_to_image_coords(rect.left(), rect.top())
             gx2, gy2 = self.label.label_to_image_coords(rect.left() + rect.width(),
                                                         rect.top() + rect.height())
-            self._crop_rect_img = QtCore.QRect(min(gx1, gx2), min(gy1, gy2),
-                                               abs(gx2 - gx1), abs(gy2 - gy1))
+            self._crop_state.confirm_selection(
+                CropBox.from_size(min(gx1, gx2), min(gy1, gy2), abs(gx2 - gx1), abs(gy2 - gy1))
+            )
 
         # 以降は“画像座標”の矩形で統一して使う
         self.update_crop_size_label(self._crop_rect_img, img_space=True)
@@ -12309,7 +12311,7 @@ class CropperApp(QtWidgets.QMainWindow):
         img_rect = getattr(self.label, "fixed_crop_rect_img", None)
         if img_rect is None:
             return
-        self._crop_rect_img = QtCore.QRect(img_rect)
+        self._crop_state.confirm_selection(image_box(img_rect))
         if bool(getattr(self, "constrain_crop_to_image", False)):
             try:
                 self._apply_current_crop_constrain(notify=False)
@@ -12929,7 +12931,7 @@ class CropperApp(QtWidgets.QMainWindow):
             return
 
         self._crop_rect = rect_now
-        self._crop_rect_img = QtCore.QRect(self.label.fixed_crop_rect_img)
+        self._crop_state.confirm_selection(self._crop_state.snapshot.fixed)
 
         # パネル位置を再スナップ
         if self._action_panel:
@@ -12972,7 +12974,7 @@ class CropperApp(QtWidgets.QMainWindow):
             rect_now = self._current_fixed_label_rect()
             if rect_now:
                 self._crop_rect = rect_now
-                self._crop_rect_img = QtCore.QRect(self.label.fixed_crop_rect_img)
+                self._crop_state.confirm_selection(self._crop_state.snapshot.fixed)
                 if self._action_panel:
                     pos1 = self._compute_action_panel_pos(rect_now, is_fixed=True)
                     self._action_panel.move(pos1)
@@ -13676,7 +13678,7 @@ class CropperApp(QtWidgets.QMainWindow):
             gx1, gy1 = self.label.label_to_image_coords(x1, y1)
             gx2, gy2 = self.label.label_to_image_coords(x2, y2)
             img_rect = QtCore.QRect(min(gx1, gx2), min(gy1, gy2), abs(gx2 - gx1), abs(gy2 - gy1))
-        self._crop_rect_img = QtCore.QRect(img_rect)
+        self._crop_state.confirm_selection(image_box(img_rect))
         if bool(getattr(self, "constrain_crop_to_image", False)):
             try:
                 self._apply_current_crop_constrain(notify=False)
@@ -13845,7 +13847,7 @@ class CropperApp(QtWidgets.QMainWindow):
             self._action_panel = None
 
         self._crop_rect = None
-        self._crop_rect_img = None
+        self._crop_state.confirm_selection(None)
         try:
             self.update_crop_size_label(None)
         except Exception:
@@ -14174,12 +14176,7 @@ class CropperApp(QtWidgets.QMainWindow):
         try:
             self.label.clear_fixed_crop()
         except Exception:
-            # 直接フィールドを掃除（保険）
-            try:
-                self.label.fixed_crop_mode = False
-                self.label.fixed_crop_rect_img = None
-            except Exception:
-                pass
+            self._crop_state.leave_fixed_mode()
 
         # --- 6) プリセットやカスタムのUIをリセット ---
         if hasattr(self, "crop_actions"):
@@ -14197,7 +14194,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
         # --- 7) 内部保持・表示のリセット ---
         self._crop_rect = None
-        self._crop_rect_img = None
+        self._crop_state.confirm_selection(None)
         try:
             self.update_crop_size_label(None)   # "0 x 0" に戻す
         except Exception:
@@ -14260,7 +14257,7 @@ class CropperApp(QtWidgets.QMainWindow):
             if rect:
                 # 追加: 画像座標の矩形も保持して即更新
                 if self.label.fixed_crop_rect_img is not None:
-                    self._crop_rect_img = QtCore.QRect(self.label.fixed_crop_rect_img)
+                    self._crop_state.confirm_selection(self._crop_state.snapshot.fixed)
                     self.update_crop_size_label(self._crop_rect_img, img_space=True)
                     self._schedule_preview(self._crop_rect_img)
 
@@ -14461,7 +14458,7 @@ class CropperApp(QtWidgets.QMainWindow):
             if cur is None or cur.isNull():
                 return
 
-            self.label.fixed_crop_rect_img_base = QtCore.QRect(cur)
+            self._crop_state.remember_fixed()
             log_debug(
                 "[constrain] sync fixed base <- current =",
                 tuple(self.label.fixed_crop_rect_img_base.getRect())
@@ -14574,32 +14571,26 @@ class CropperApp(QtWidgets.QMainWindow):
             if new_rect is not None:
                 if QtCore.QRect(self.label.fixed_crop_rect_img) != QtCore.QRect(new_rect):
                     changed = True
-                self.label.fixed_crop_rect_img = QtCore.QRect(new_rect)
+                self._crop_state.edit_box(
+                    image_box(new_rect), fixed=True, confirm=True, remember=not new_rect.isNull(),
+                )
                 try:
                     self.label.fixed_crop_size = (int(new_rect.width()), int(new_rect.height()))
                 except Exception:
                     pass
-                self._crop_rect_img = QtCore.QRect(new_rect)
                 self._crop_rect = self.label._fixed_rect_labelcoords()
         elif getattr(self.label, "drag_rect_img", None) is not None:
             new_rect, clipped = self.label._adjust_existing_rect_into_image(self.label.drag_rect_img)
             if new_rect is not None:
                 if QtCore.QRect(self.label.drag_rect_img) != QtCore.QRect(new_rect):
                     changed = True
-                self.label.drag_rect_img = QtCore.QRect(new_rect)
-                self._crop_rect_img = QtCore.QRect(new_rect)
+                self._crop_state.edit_box(image_box(new_rect), confirm=True)
                 self._crop_rect = self.label._drag_rect_labelcoords()
         else:
             return False
 
         if self._crop_rect_img is None or self._crop_rect_img.isNull():
             self._crop_rect = None
-
-        # ★追加：固定矩形を補正した場合、ナビ用baseも必ず現在矩形へ同期
-        try:
-            self._sync_fixed_rect_base_to_current()
-        except Exception as e:
-            log_debug("[constrain] apply sync base error:", repr(e))
 
         if notify and clipped:
             self.show_crop_clip_notice()
