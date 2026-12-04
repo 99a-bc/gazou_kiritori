@@ -33,11 +33,23 @@ class CropState:
     def pin(self, box: CropBox) -> None:
         self.update(fixed_mode=True, fixed=box, carry=box, confirmed=box)
 
+    def edit_box(self, box: CropBox | None, *, fixed: bool = False, confirm: bool = False) -> None:
+        """Publish an edit candidate and optionally advance the confirmed selection."""
+        changes = {"fixed" if fixed else "draft": box}
+        if confirm:
+            changes["confirmed"] = box
+        self.update(**changes)
+
+    def confirm_selection(self, box: CropBox | None) -> None:
+        self.update(confirmed=box)
+
+    def remember_fixed(self) -> None:
+        snapshot = self.snapshot
+        if snapshot.fixed_mode and snapshot.fixed is not None:
+            self.update(carry=snapshot.fixed)
+
     def apply_nudge(self, box: CropBox, *, fixed: bool) -> None:
-        if fixed:
-            self.update(confirmed=box, fixed=box)
-        else:
-            self.update(confirmed=box, draft=box)
+        self.edit_box(box, fixed=fixed, confirm=True)
 
     def confirm_adjustment(self, box: CropBox, *, fixed: bool) -> None:
         if fixed:

@@ -544,5 +544,28 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
         self.assertEqual(self.label.fixed_crop_size, (4, 2))
 
 
+    def test_arrow_confirms_the_moved_fixed_box_without_advancing_carry_or_signal(self):
+        self.label.fixed_crop_mode = True
+        self.label.fixed_crop_rect_img = QtCore.QRect(2, 2, 4, 3)
+        self.label.fixed_crop_rect_img_base = QtCore.QRect(1, 2, 4, 3)
+        notices = []
+        self.label.fixedSelectionMade.connect(lambda *args: notices.append(args))
+        self.label.movedRect.connect(lambda *args: notices.append(args))
+        before = self.label._crop_state.snapshot
+
+        event = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Right,
+            QtCore.Qt.KeyboardModifier.NoModifier,
+        )
+        self.label.keyPressEvent(event)
+
+        active = self.label._crop_state.snapshot
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(active.fixed, CropBox(3, 2, 7, 5))
+        self.assertEqual(active.confirmed, active.fixed)
+        self.assertEqual(active.carry, before.carry)
+        self.assertEqual(notices, [])
+
+
 if __name__ == "__main__":
     unittest.main()

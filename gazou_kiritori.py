@@ -3138,7 +3138,7 @@ class CropLabel(QtWidgets.QLabel):
             if event.button() == QtCore.Qt.MouseButton.LeftButton:
                 img_x, img_y = self.label_to_image_coords(pt.x(), pt.y())
                 self._drag_start_img = (img_x, img_y)
-                self.drag_rect_img = None
+                self._crop_state.edit_box(None)
                 if hasattr(self.mainwin, "_hide_action_panel"):
                     self.mainwin._hide_action_panel()
 
@@ -3450,11 +3450,7 @@ class CropLabel(QtWidgets.QLabel):
                 if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                     self.mainwin.show_crop_clip_notice()
 
-            self.fixed_crop_rect_img = QtCore.QRect(new_rect)
-            try:
-                self.mainwin._crop_rect_img = QtCore.QRect(new_rect)
-            except Exception:
-                pass
+            self._crop_state.edit_box(image_box(new_rect), fixed=True, confirm=True)
 
             x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
             x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
@@ -3553,13 +3549,13 @@ class CropLabel(QtWidgets.QLabel):
                     )
 
                 if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
-                    self.fixed_crop_rect_img = new_rect
+                    self._crop_state.edit_box(image_box(new_rect), fixed=True)
                     x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
                     x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
                     rect_label = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
                     self.fixedSelectionMade.emit(rect_label, pt)
                 elif self.drag_rect_img is not None:
-                    self.drag_rect_img = new_rect
+                    self._crop_state.edit_box(image_box(new_rect))
                     x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
                     x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
                     rect_label = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
@@ -3601,13 +3597,13 @@ class CropLabel(QtWidgets.QLabel):
             if self._constrain_enabled():
                 new_rect = self._clamp_edge_resize_rect(new_rect, clamp_handle)
             if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
-                self.fixed_crop_rect_img = new_rect
+                self._crop_state.edit_box(image_box(new_rect), fixed=True)
                 x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
                 x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
                 rect_label = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
                 self.fixedSelectionMade.emit(rect_label, pt)
             elif self.drag_rect_img is not None:
-                self.drag_rect_img = new_rect
+                self._crop_state.edit_box(image_box(new_rect))
                 x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
                 x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
                 rect_label = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
@@ -3657,7 +3653,7 @@ class CropLabel(QtWidgets.QLabel):
                     new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
                     if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                         self.mainwin.show_crop_clip_notice()
-                self.fixed_crop_rect_img = QtCore.QRect(new_rect)
+                self._crop_state.edit_box(image_box(new_rect), fixed=True)
                 self.update()
                 x1, y1 = self.image_to_label_coords(self.fixed_crop_rect_img.left(),  self.fixed_crop_rect_img.top())
                 x2, y2 = self.image_to_label_coords(self.fixed_crop_rect_img.right(), self.fixed_crop_rect_img.bottom())
@@ -3668,7 +3664,7 @@ class CropLabel(QtWidgets.QLabel):
                 if not hasattr(self, '_drag_start_img') or self._drag_start_img is None:
                     x0, y0 = self.label_to_image_coords(pt.x(), pt.y())
                     self._drag_start_img = (x0, y0)
-                    self.drag_rect_img = None
+                    self._crop_state.edit_box(None)
                     if hasattr(self.mainwin, "_hide_action_panel"):
                         self.mainwin._hide_action_panel()
                     dlg = getattr(self.mainwin, "_nudge_overlay", None)
@@ -3680,16 +3676,17 @@ class CropLabel(QtWidgets.QLabel):
                 if getattr(self.mainwin, "multiple_lock_enabled", False):
                     mw = getattr(self.mainwin, "multiple_w", 64)
                     mh = getattr(self.mainwin, "multiple_h", 64)
-                    self.drag_rect_img = self._apply_multiple_and_keep_inside(x1, y1, img_x, img_y, mw, mh)
+                    new_rect = self._apply_multiple_and_keep_inside(x1, y1, img_x, img_y, mw, mh)
                 else:
                     if self._constrain_enabled():
-                        self.drag_rect_img = self._build_constrained_drag_rect(x1, y1, img_x, img_y)
+                        new_rect = self._build_constrained_drag_rect(x1, y1, img_x, img_y)
                     else:
                         left   = min(x1, img_x)
                         top    = min(y1, img_y)
                         right  = max(x1, img_x)
                         bottom = max(y1, img_y)
-                        self.drag_rect_img = QtCore.QRect(left, top, right - left, bottom - top)
+                        new_rect = QtCore.QRect(left, top, right - left, bottom - top)
+                self._crop_state.edit_box(image_box(new_rect))
 
                 self.update()
                 if self.drag_rect_img is not None and self.drag_rect_img.width() > 0 and self.drag_rect_img.height() > 0:
@@ -3700,9 +3697,9 @@ class CropLabel(QtWidgets.QLabel):
                 else:
                     try:
                         self.mainwin._crop_rect = None
-                        self.mainwin._crop_rect_img = None
                     except Exception:
                         pass
+                    self._crop_state.confirm_selection(None)
                     if hasattr(self.mainwin, "update_crop_size_label"):
                         self.mainwin.update_crop_size_label(None)
 
@@ -3949,11 +3946,7 @@ class CropLabel(QtWidgets.QLabel):
 
 
                 # ★ 非調整モードで手動移動した固定矩形も基準矩形として更新
-                try:
-                    if getattr(self, "fixed_crop_mode", False) and getattr(self, "fixed_crop_rect_img", None) is not None:
-                        self.fixed_crop_rect_img_base = QtCore.QRect(self.fixed_crop_rect_img)
-                except Exception:
-                    pass
+                self._crop_state.remember_fixed()
 
                 # Nudge を復帰
                 _resume_nudge()
@@ -4074,7 +4067,7 @@ class CropLabel(QtWidgets.QLabel):
             pos = self.mapFromGlobal(QtGui.QCursor.pos())
             img_x0, img_y0 = self.label_to_image_coords(pos.x(), pos.y())
             self._drag_start_img = (img_x0, img_y0)
-            self.drag_rect_img = None
+            self._crop_state.edit_box(None)
 
             try:
                 self.mainwin._hide_action_panel()
@@ -4697,7 +4690,6 @@ class CropLabel(QtWidgets.QLabel):
                     rect, clipped = self._adjust_existing_rect_into_image(rect)
                     if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                         self.mainwin.show_crop_clip_notice()
-                self.fixed_crop_rect_img = QtCore.QRect(rect)
                 is_fixed = True
 
         # --- 通常ドラッグ矩形：画像座標で平行移動 ---
@@ -4712,16 +4704,11 @@ class CropLabel(QtWidgets.QLabel):
                     rect, clipped = self._adjust_existing_rect_into_image(rect)
                     if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                         self.mainwin.show_crop_clip_notice()
-                self.drag_rect_img = QtCore.QRect(rect)
-                is_fixed = False
 
         # --- 矢印キーで何か動かした場合のみ、こちら側でUI同期（シグナルは出さない） ---
         if moved and rect is not None:
             # 1) メイン側の“現在の矩形（画像座標）”を同期
-            try:
-                self.mainwin._crop_rect_img = QtCore.QRect(rect)
-            except Exception:
-                pass
+            self._crop_state.edit_box(image_box(rect), fixed=is_fixed, confirm=True)
 
             # 2) ラベル座標へ変換（right()/bottom() を使い +1 で幅/高に一致）
             x1, y1 = self.image_to_label_coords(rect.left(),  rect.top())
