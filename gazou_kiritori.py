@@ -62,7 +62,7 @@ from vfs_archive_cache import ArchiveReaderCache, physical_archive_signature
 from vfs_memzip import MemZipRegistry
 
 APP_NAME = "画像切り取りツール"
-APP_VERSION = "1.2.7" 
+APP_VERSION = "1.3.0"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 
