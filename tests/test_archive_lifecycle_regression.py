@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 import zipfile
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 from typing import Iterator
+from unittest.mock import patch
 
-
-sys.dont_write_bytecode = True
 
 try:
     from tests.helpers import temporary_directory
@@ -148,6 +147,49 @@ class ArchiveLifecycleRegressionTests(unittest.TestCase):
                 ),
                 "old/photo.png",
             )
+
+    def test_archive_index_uses_the_reader_held_during_replacement(self) -> None:
+        with self._archive_workspace() as temporary_root:
+            path = self._write_archive(temporary_root / "source.zip", [("Folder/Page.PNG", b"old")])
+            key = str(path)
+            original_open = application._open_zip_uncached
+
+            def snapshot_open(source):
+                # A byte snapshot lets Windows replace the underlying file
+                # while the previous reader is still leased.
+                if source == key:
+                    return zipfile.ZipFile(BytesIO(path.read_bytes()))
+                return original_open(source)
+
+            with patch.object(application, "_open_zip_uncached", side_effect=snapshot_open):
+                with application._lease_zip_cached(key) as old:
+                    self._write_archive(path, [("FOLDER/page.png", b"new generation")])
+                    with application._lease_zip_cached(key) as new:
+                        stale_name = application._zip_resolve_inner(key, "folder/page.png", reader=old)
+                        current_name = application._zip_resolve_inner(key, "folder/page.png", reader=new)
+                        self.assertEqual((stale_name, old.read(stale_name)), ("Folder/Page.PNG", b"old"))
+                        self.assertEqual((current_name, new.read(current_name)), ("FOLDER/page.png", b"new generation"))
+                self.assertIsNone(old.fp)
+
+    def test_reader_open_retries_if_generation_changes_during_open(self) -> None:
+        with self._archive_workspace() as temporary_root:
+            path = self._write_archive(temporary_root / "replace-during-open.zip", [("before", b"old")])
+            key = str(path)
+            opened = []
+
+            def snapshot_and_replace(source):
+                self.assertEqual(source, key)
+                reader = zipfile.ZipFile(BytesIO(path.read_bytes()))
+                opened.append(reader)
+                if len(opened) == 1:
+                    self._write_archive(path, [("after", b"new generation")])
+                return reader
+
+            with patch.object(application, "_open_zip_uncached", side_effect=snapshot_and_replace):
+                with application._lease_zip_cached(key) as active:
+                    self.assertEqual(active.read("after"), b"new generation")
+                    self.assertEqual(len(opened), 2)
+                    self.assertIsNone(opened[0].fp)
 
     def test_casefold_index_cache_reuses_unchanged_archive(self) -> None:
         with self._archive_workspace() as temporary_root:

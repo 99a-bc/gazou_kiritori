@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import unittest
 import zipfile
 from collections import OrderedDict
@@ -11,8 +10,6 @@ from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Iterator
-
-sys.dont_write_bytecode = True
 
 try:
     from tests.helpers import temporary_directory
@@ -24,7 +21,6 @@ from PIL import Image
 import gazou_kiritori as application
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 
 
 def _png_bytes(
@@ -533,18 +529,6 @@ class ZipCacheCharacterizationTests(_IsolatedVfsTestCase):
         self.assertEqual(application._MEM_ZIP_COUNTER, original_counter)
         self.assertEqual(application._open_zip_cached.cache_info().currsize, 0)
         self.assertEqual(application._zip_index_lower.cache_info().currsize, 0)
-
-
-def tearDownModule() -> None:
-    """Remove bytecode produced while unittest discovery imported this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

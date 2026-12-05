@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 import zipfile
 from contextlib import contextmanager
@@ -10,8 +9,6 @@ from io import BytesIO
 from pathlib import Path
 from typing import Iterator
 
-
-sys.dont_write_bytecode = True
 
 try:
     from tests.helpers import temporary_directory
@@ -21,7 +18,6 @@ except ModuleNotFoundError:
 import gazou_kiritori as application
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 
 
 class MemZipLifecycleRegressionTests(unittest.TestCase):
@@ -299,18 +295,6 @@ class MemZipLifecycleRegressionTests(unittest.TestCase):
                 application._open_zip_cached(memzip_id)
 
             self.assertIsNone(reader.fp)
-
-
-def tearDownModule() -> None:
-    """Remove bytecode produced while unittest discovery imported this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

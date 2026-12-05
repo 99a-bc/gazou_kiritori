@@ -4,13 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import io
-import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-
-sys.dont_write_bytecode = True
 
 # The application deliberately preloads Torch before importing PyQt6.  Import it
 # before asking the shared helper for a QApplication so this test preserves that
@@ -24,9 +20,9 @@ except ModuleNotFoundError:
 
 from PIL import Image
 from PyQt6 import QtCore, QtGui, QtWidgets
+from crop_geometry import CropBox
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 
 
 class _MouseMoveEvent:
@@ -60,6 +56,13 @@ class _CropRecordingImage:
     def crop(self, box: tuple[int, int, int, int]) -> Any:
         self.recorded_box = box
         raise _StopAfterCrop("crop box recorded before save side effects")
+
+
+class _CropWindowState(SimpleNamespace):
+    _crop_rect_img = application.CropRectProjection("confirmed")
+
+    def __init__(self, label):
+        super().__init__(label=label, _crop_state=label._crop_state)
 
 
 class _CropLabelTestCase(unittest.TestCase):
@@ -221,6 +224,26 @@ class CropLabelGeometryCharacterizationTests(_CropLabelTestCase):
         self.assertRect(oversized, (0, 0, 10, 8))
         self.assertTrue(clipped)
 
+    def test_image_bounds_fit_preserves_legacy_null_and_one_pixel_edges(self):
+        for (x, y, width, height), expected, did_clip in (
+            ((-5, 11, 0, 0), (-5, 11, 0, 0), False),
+            ((10, 8, 1, 1), (9, 7, 1, 1), False),
+            ((3, 4, 0, 5), (3, 3, 1, 5), False),
+            ((3, 4, -2, 1), (3, 4, 1, 1), False),
+            ((-4, 1, 16, 1), (0, 1, 10, 1), True),
+        ):
+            with self.subTest(rect=(x, y, width, height)):
+                box = CropBox.from_size(x, y, width, height)
+                self.assertEqual(
+                    box.fitted_inside(CropBox(0, 0, 10, 8)),
+                    (CropBox.from_size(*expected), did_clip),
+                )
+                fitted, clipped = self.label._adjust_existing_rect_into_image(
+                    QtCore.QRect(x, y, width, height),
+                )
+                self.assertRect(fitted, expected)
+                self.assertEqual(clipped, did_clip)
+
     def test_free_edge_resize_changes_width_and_height_independently(self) -> None:
         self.mainwin.constrain_crop_to_image = True
         width_change = self.label._clamp_edge_resize_rect(
@@ -234,6 +257,32 @@ class CropLabelGeometryCharacterizationTests(_CropLabelTestCase):
 
         self.assertRect(width_change, (2, 2, 7, 3))
         self.assertRect(height_change, (2, 2, 4, 6))
+
+    def test_eight_drag_handles_update_the_candidate_before_the_move_signal(self):
+        cases = {
+            "t": (0, 1, (3, 1, 4, 5)), "tr": (9, 1, (3, 1, 7, 5)),
+            "r": (9, 0, (3, 3, 7, 3)), "br": (9, 7, (3, 3, 7, 5)),
+            "b": (0, 7, (3, 3, 4, 5)), "bl": (1, 7, (1, 3, 6, 5)),
+            "l": (1, 0, (1, 3, 6, 3)), "tl": (1, 1, (1, 1, 6, 5)),
+            "crossed": (8, 0, (6, 3, 3, 3)),
+        }
+        self.label.adjust_mode = True
+        observed = []
+        self.label.movedRect.connect(lambda _rect: observed.append(self.label._crop_state.snapshot))
+        for handle, (x, y, shape) in cases.items():
+            with self.subTest(handle=handle):
+                initial = QtCore.QRect(3, 3, 4, 3)
+                self.label.drag_rect_img = initial
+                self.label._resize_start_rect_img = initial
+                self.label._resize_handle = "l" if handle == "crossed" else handle
+                observed.clear()
+
+                self.label.mouseMoveEvent(_MouseMoveEvent(x, y))  # type: ignore[arg-type]
+
+                self.assertRect(self.label.drag_rect_img, shape)
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0].draft, CropBox.from_size(*shape))
+                self.assertIsNone(observed[0].confirmed)
 
     def test_small_odd_even_landscape_and_portrait_image_bounds(self) -> None:
         for size in ((1, 1), (2, 2), (7, 3), (3, 7), (5, 7), (6, 8)):
@@ -381,14 +430,51 @@ class CropLabelGeometryCharacterizationTests(_CropLabelTestCase):
                 self.assertLessEqual(error, 1)
         self.assertEqual(maximum_error, 1)
 
-    def test_inclusive_imgrect_helper_collapses_one_pixel_selection(self) -> None:
+    def test_edit_rect_projection_keeps_a_single_image_pixel_at_identity(self) -> None:
         one_pixel = QtCore.QRect(2, 3, 1, 1)
         converted = self.label._imgrect_to_labelrect(one_pixel)
-        self.assertRect(converted, (2, 3, 0, 0))
+        self.assertRect(converted, (2, 3, 1, 1))
 
         self.label.drag_rect_img = QtCore.QRect(one_pixel)
         exclusive_edge_conversion = self.label._drag_rect_labelcoords()
         self.assertRect(exclusive_edge_conversion, (2, 3, 1, 1))
+
+    def test_edit_projection_has_no_display_minimum_during_zoom_out(self) -> None:
+        one_pixel = QtCore.QRect(0, 0, 1, 1)
+        self._configure_view(image_size=(10, 8), zoom=0.1)
+        self.label.drag_rect_img = one_pixel
+        self.assertRect(self.label._imgrect_to_labelrect(one_pixel), (0, 0, 0, 0))
+        self.assertRect(self.label.drag_rect_img, (0, 0, 1, 1))
+        self.assertEqual(CropBox.from_size(*one_pixel.getRect()).as_tuple(), (0, 0, 1, 1))
+
+    def test_pure_transform_matches_legacy_rounding_at_zoom_extremes(self):
+        for zoom in (0.1, 0.75, 1.0, 1.33, 8.0):
+            full_width = max(1, round(17 * zoom))
+            full_height = max(1, round(11 * zoom))
+            for pan_x, pan_y in ((0, 0), (full_width // 3, full_height // 3)):
+                label_left, label_top = 6, 4
+                self._configure_view(
+                    image_size=(23, 13),
+                    base_size=(17, 11),
+                    zoom=zoom,
+                    pixmap_size=(full_width, full_height),
+                    label_size=(full_width + 2 * label_left, full_height + 2 * label_top),
+                    view_rect=(pan_x, pan_y, full_width - pan_x, full_height - pan_y),
+                )
+                for x, y in ((0, 0), (23, 13), (1, 1), (-3, -1), (25.5, 14.5), (2.5, 3.5)):
+                    with self.subTest(zoom=zoom, pan=(pan_x, pan_y), point=(x, y)):
+                        self.assertEqual(self.label.image_to_label_coords(x, y), (
+                            round((float(x) * (full_width / 23.0) - pan_x) + label_left),
+                            round((float(y) * (full_height / 13.0) - pan_y) + label_top),
+                        ))
+                        self.assertEqual(self.label.label_to_image_coords(x, y), (
+                            round(float(pan_x + (x - label_left)) * (23.0 / full_width)),
+                            round(float(pan_y + (y - label_top)) * (13.0 / full_height)),
+                        ))
+
+    def test_half_open_box_preserves_one_pixel_and_clips_to_image_edges(self):
+        self.assertEqual(CropBox.from_size(9, 7, 1, 1).clipped_to_image(10, 8).as_tuple(), (9, 7, 10, 8))
+        self.assertEqual(CropBox.from_size(-1, -2, 13, 11).clipped_to_image(10, 8).as_tuple(), (0, 0, 10, 8))
 
 
 class CropModeStateCharacterizationTests(_CropLabelTestCase):
@@ -449,7 +535,7 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
     def test_unfix_moves_current_fixed_rect_to_free_state(self) -> None:
         self.label.start_fixed_crop((4, 2))
         fixed_rect = QtCore.QRect(self.label.fixed_crop_rect_img)
-        fake_app = SimpleNamespace(label=self.label, _crop_rect_img=None)
+        fake_app = _CropWindowState(self.label)
 
         application.CropperApp.unfix_fixed_mode(fake_app)
 
@@ -462,7 +548,7 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
     def test_aspect_lock_promotes_free_rect_and_off_keeps_fixed_mode(self) -> None:
         free_rect = QtCore.QRect(1, 2, 6, 3)
         self.label.drag_rect_img = QtCore.QRect(free_rect)
-        fake_app = SimpleNamespace(label=self.label, _crop_rect_img=None)
+        fake_app = _CropWindowState(self.label)
 
         application.CropperApp.set_aspect_lock(fake_app, True)
 
@@ -486,6 +572,12 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
     def test_finalize_synchronizes_croplabel_and_cropperapp_rect_copies(
         self,
     ) -> None:
+        def receive_adjustment(_label_rect, _fixed):
+            self.mainwin._crop_rect_img = application.image_qrect(
+                self.label._crop_state.snapshot.confirmed,
+            )
+
+        self.label.adjustmentFinished.connect(receive_adjustment)
         free_rect = QtCore.QRect(2, 1, 5, 4)
         self.label.drag_rect_img = QtCore.QRect(free_rect)
         self.label._finalize_adjust_interaction(QtCore.QPoint(7, 5))
@@ -505,16 +597,27 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
         self.assertEqual(self.label.fixed_crop_size, (4, 2))
 
 
-def tearDownModule() -> None:
-    """Remove bytecode produced before this test module disabled cache writes."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
+    def test_arrow_confirms_the_moved_fixed_box_without_advancing_carry_or_signal(self):
+        self.label.fixed_crop_mode = True
+        self.label.fixed_crop_rect_img = QtCore.QRect(2, 2, 4, 3)
+        self.label.fixed_crop_rect_img_base = QtCore.QRect(1, 2, 4, 3)
+        notices = []
+        self.label.fixedSelectionMade.connect(lambda *args: notices.append(args))
+        self.label.movedRect.connect(lambda *args: notices.append(args))
+        before = self.label._crop_state.snapshot
+
+        event = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Right,
+            QtCore.Qt.KeyboardModifier.NoModifier,
+        )
+        self.label.keyPressEvent(event)
+
+        active = self.label._crop_state.snapshot
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(active.fixed, CropBox(3, 2, 7, 5))
+        self.assertEqual(active.confirmed, active.fixed)
+        self.assertEqual(active.carry, before.carry)
+        self.assertEqual(notices, [])
 
 
 if __name__ == "__main__":

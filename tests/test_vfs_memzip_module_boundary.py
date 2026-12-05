@@ -11,9 +11,6 @@ from pathlib import Path
 from vfs_memzip import MemZipRegistry
 
 
-sys.dont_write_bytecode = True
-
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 THREAD_TIMEOUT = 3.0
 
@@ -396,18 +393,6 @@ if loaded:
                     set(registry.bytes_by_id),
                     set(registry.metadata_by_id),
                 )
-
-
-def tearDownModule() -> None:
-    """Remove bytecode produced while unittest discovery imported this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

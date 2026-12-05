@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import threading
 import unittest
 import zipfile
@@ -13,8 +12,6 @@ from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-
-sys.dont_write_bytecode = True
 
 try:
     from tests.helpers import create_test_zip, temporary_directory
@@ -28,7 +25,6 @@ import gazou_kiritori as application
 from PIL import Image
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 EVENT_TIMEOUT_SECONDS = 5.0
 
 
@@ -50,15 +46,23 @@ class _SignalRecorder:
     def __init__(self) -> None:
         self.events: list[tuple[int, str, bytes, int]] = []
 
-    def emit(self, row: int, path: str, png: bytes, generation: int) -> None:
-        self.events.append((row, path, png, generation))
+    def emit(self, job: application._ThumbnailJob, png: bytes) -> None:
+        self.events.append((job.row, job.path, png, job.generation))
 
 
 class _OverlayModel:
     def __init__(self, generation: int) -> None:
         self._gen = generation
         self.thumb_size = (80, 120)
-        self.dirOverlayReady = _SignalRecorder()
+        self._overlayJobReady = _SignalRecorder()
+
+    def _job_is_current(self, job: application._ThumbnailJob) -> bool:
+        return job.generation == self._gen and job.size == self.thumb_size
+
+    def make_job(self, row: int, path: str) -> application._ThumbnailJob:
+        return application._ThumbnailJob(
+            row, path, application.norm_vpath(path), self._gen, self.thumb_size, 0, None,
+        )
 
 
 @dataclass(frozen=True)
@@ -119,14 +123,12 @@ class ArchiveCoverThumbnailRegressionTests(unittest.TestCase):
 
             application._DirOverlayTask(
                 model,
-                row,
-                path,
-                generation,
+                model.make_job(row, path),
             ).run()
 
-            self.assertEqual(len(model.dirOverlayReady.events), 1)
+            self.assertEqual(len(model._overlayJobReady.events), 1)
             emitted_row, emitted_path, png, emitted_generation = (
-                model.dirOverlayReady.events[0]
+                model._overlayJobReady.events[0]
             )
             self.assertEqual(emitted_row, row)
             self.assertEqual(emitted_path, path)
@@ -167,9 +169,7 @@ class ArchiveCoverThumbnailRegressionTests(unittest.TestCase):
             model = _OverlayModel(generation)
             task = application._DirOverlayTask(
                 model,
-                row,
-                target_path,
-                generation,
+                model.make_job(row, target_path),
             )
             original_open = application._open_zip_cached
             original_lease = application._lease_zip_cached
@@ -251,7 +251,7 @@ class ArchiveCoverThumbnailRegressionTests(unittest.TestCase):
                     target_reader_closed_after_release
                 ),
                 target_open_count=target_open_count,
-                events=tuple(model.dirOverlayReady.events),
+                events=tuple(model._overlayJobReady.events),
                 target_path=target_path,
                 row=row,
                 generation=generation,
@@ -270,7 +270,9 @@ class ArchiveCoverThumbnailRegressionTests(unittest.TestCase):
         self.assertEqual(outcome.cache_currsize, 8)
         self.assertFalse(outcome.target_reader_closed_during_eviction)
         self.assertTrue(outcome.target_reader_closed_after_release)
-        self.assertGreaterEqual(outcome.target_open_count, 3)
+        # Index resolution must use the already leased reader instead of
+        # reacquiring the archive by path after eviction.
+        self.assertEqual(outcome.target_open_count, 2)
         self.assertEqual(len(outcome.events), 1)
 
     def test_active_overlay_generation_survives_unrelated_lru_eviction(
@@ -292,18 +294,6 @@ class ArchiveCoverThumbnailRegressionTests(unittest.TestCase):
         with Image.open(BytesIO(png)) as generated:
             generated.load()
             self.assertEqual(generated.format, "PNG")
-
-
-def tearDownModule() -> None:
-    """Remove bytecode created while unittest discovered this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

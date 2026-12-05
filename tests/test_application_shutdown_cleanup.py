@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import ast
-import sys
 import unittest
 from collections import OrderedDict
 from pathlib import Path
 from unittest import mock
 
 
-sys.dont_write_bytecode = True
-
 import gazou_kiritori as application
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
 
 
 class _FakeThreadPool:
@@ -336,18 +332,6 @@ class ApplicationCleanupHookTests(unittest.TestCase):
         self.assertEqual(install_calls[0].args[0].id, "app")
         self.assertLess(qapplication_calls[0].lineno, install_calls[0].lineno)
         self.assertLess(install_calls[0].lineno, event_loop_calls[0].lineno)
-
-
-def tearDownModule() -> None:
-    """Remove bytecode produced while unittest discovery imported this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-
-sys.dont_write_bytecode = True
 
 # The application deliberately preloads Torch before importing PyQt6.
 import gazou_kiritori as application
@@ -19,9 +15,46 @@ except ModuleNotFoundError:
     from helpers import get_qapplication  # type: ignore[no-redef]
 
 from PyQt6 import QtCore, QtWidgets
+from navigation import FolderHistory
 
 
-TEST_BYTECODE_CACHE = Path(__file__).resolve().parent / "__pycache__"
+class FolderHistoryTests(unittest.TestCase):
+    def test_visit_after_back_discards_forward_entries_and_normalized_duplicates(self):
+        history = FolderHistory()
+        self.assertFalse(history.move(-1))
+        self.assertTrue(history.visit("Folder", str.casefold))
+        self.assertTrue(history.visit("Archive", str.casefold))
+        self.assertTrue(history.move(-1))
+        self.assertTrue(history.can_go_forward)
+        self.assertFalse(history.visit("FOLDER", str.casefold))
+        self.assertEqual(history.current, "Folder")
+        self.assertFalse(history.can_go_back)
+        self.assertFalse(history.can_go_forward)
+        self.assertFalse(history.move(1))
+
+    def test_back_forward_update_buttons_before_opening_the_original_path(self):
+        history = FolderHistory()
+        nested = "zip://memzip:2!/深い/"
+        outer = "zip://Outer.CBZ!/Dir/"
+        history.visit(outer, str.casefold)
+        history.visit(nested, str.casefold)
+        calls = []
+        subject = SimpleNamespace(
+            _folder_history=history,
+            _update_nav_buttons=lambda: calls.append(
+                ("buttons", history.can_go_back, history.can_go_forward),
+            ),
+            open_folder=lambda path, **args: calls.append(("open", path, args)),
+        )
+        application.CropperApp._nav_go(subject, -1)
+        application.CropperApp._nav_go(subject, 1)
+        application.CropperApp._nav_go(subject, 1)
+        self.assertEqual(calls, [
+            ("buttons", False, True),
+            ("open", outer, {"_from_history": True, "_src": "back"}),
+            ("buttons", True, False),
+            ("open", nested, {"_from_history": True, "_src": "forward"}),
+        ])
 
 
 class _RecordingPool:
@@ -160,6 +193,18 @@ class _NavigationTestCase(unittest.TestCase):
 
 
 class ThumbnailRowNavigationTests(_NavigationTestCase):
+    def test_focus_scroll_selection_and_preview_keep_existing_order(self):
+        subject, listview = self.make_navigator(
+            ["first.png", "second.png"], current_row=0, current_valid=True,
+        )
+        events = []
+        listview.setFocus = lambda _reason: events.append("focus")
+        listview.scrollTo = lambda index, _hint: events.append(("scroll", index.row()))
+        listview.setCurrentIndex = lambda index: events.append(("select", index.row()))
+        subject._preview_from_thumb_index = lambda index: events.append(("preview", index.row()))
+        application.CropperApp._move_thumb_focus(subject, 1)
+        self.assertEqual(events, ["focus", ("scroll", 1), ("select", 1), ("preview", 1)])
+
     def test_empty_list_does_not_select_scroll_focus_or_preview(self) -> None:
         for delta in (-1, 1):
             with self.subTest(delta=delta):
@@ -503,18 +548,6 @@ class CustomListViewKeyBehaviorTests(_NavigationTestCase):
 
                 self.assertTrue(event.ignored)
                 self.assertFalse(event.accepted)
-
-
-def tearDownModule() -> None:
-    """Remove bytecode created while unittest discovered this module."""
-    if not TEST_BYTECODE_CACHE.is_dir():
-        return
-    for bytecode_file in TEST_BYTECODE_CACHE.glob("*.py[co]"):
-        bytecode_file.unlink()
-    try:
-        TEST_BYTECODE_CACHE.rmdir()
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":

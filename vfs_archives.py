@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import zipfile
+from threading import Lock
 
 from vfs_paths import _ext
 
@@ -42,6 +43,7 @@ class SevenZipCompat:
     - namelist()
     - getinfo(name) -> .CRC / .file_size / .date_time を持つオブジェクト
     - open(name) -> バイナリ file-like (BytesIO)
+    - read(name) -> bytes
     """
 
     def __init__(self, path: str):
@@ -66,10 +68,16 @@ class SevenZipCompat:
             )
 
         self._zf = zf
+        self._extract_lock = Lock()
+        self.closed = False
 
         # 古いバージョン（0.22 以前）は read() がある、新しい 1.0 以降は無い
         self._has_read = hasattr(self._zf, "read")
-        self._build_index()
+        try:
+            self._build_index()
+        except Exception:
+            self.close()
+            raise
 
     # ------- メタ情報のインデックス -------
 
@@ -123,7 +131,18 @@ class SevenZipCompat:
         ZipFile.open と同じノリで、バイナリ file-like を返す。
         """
         target = name.replace("\\", "/")
+        # A cached reader can be leased by several callers at once. The
+        # backend's cursor and decompressor must stay with one extraction.
+        with self._extract_lock:
+            if self.closed:
+                raise ValueError("Attempt to use a closed 7z reader")
+            return self._extract_member(target)
 
+    def read(self, name: str) -> bytes:
+        with self.open(name) as stream:
+            return stream.read()
+
+    def _extract_member(self, target: str):
         # --- 古い py7zr (read/readall がある) 向け ---
         if self._has_read:
             self._zf.reset()
@@ -179,7 +198,10 @@ class SevenZipCompat:
         return factory.io._buf
 
     def close(self):
-        self._zf.close()
+        with self._extract_lock:
+            if not self.closed:
+                self._zf.close()
+                self.closed = True
 
 
 def open_physical_archive(zip_path: str, log_debug=None):

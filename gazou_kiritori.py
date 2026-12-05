@@ -8,8 +8,10 @@ import time
 import tempfile
 import subprocess
 from threading import Lock
+from dataclasses import dataclass
 from pathlib import Path
 from io import BytesIO
+from weakref import ref
 
 # ===== torch preload (MUST be before any Qt import) =====
 try:
@@ -27,6 +29,16 @@ from PyQt6.QtWidgets import QSizePolicy, QMessageBox, QDialogButtonBox
 # ===== third-party (PIL) =====
 from PIL import Image, ImageOps
 from PIL.ImageQt import ImageQt  # ← ここに移動（Qt import 後でOK）
+from image_loader import EditableSource, read_editable_source
+from image_save import (
+    SourceGeneration, batch_output_path, jpeg_compatible,
+    save_encoded_image, write_single_crop,
+)
+from app_settings import StartupSettings
+from crop_geometry import CropBox, ViewTransform
+from crop_state import CropState
+from qt_crop_state import CropRectProjection, image_box, image_qrect
+from navigation import FolderHistory, adjacent_thumbnail_row
 
 # ===== Background removal (optional) =====
 try:
@@ -71,6 +83,7 @@ from vfs_paths import (
 from collections import OrderedDict
 _IMG_CACHE = OrderedDict()
 _IMG_CACHE_MAX = 8
+_IMG_CACHE_LOCK = Lock()
 _SHUTDOWN_WORKER_WAIT_MS = 5000
 
 # --- zip内zip 用：メモリ上に展開した zip 本体 ---
@@ -113,52 +126,78 @@ def log_debug(*args, **kwargs):
         print(*args, **kwargs)
 
 def _sig_for(path_or_uri: str):
-    import os
     if is_zip_uri(path_or_uri):
         zp, inner = parse_zip_uri(path_or_uri)
-        with _lease_zip_cached(zp) as zf:
+        with _ARCHIVE_READER_CACHE.lease_with_signature(
+            zp, _open_zip_uncached, _archive_cache_signature,
+        ) as (zf, generation):
             # ★ まずケース非依存で実在名に解決
-            inner2 = _zip_resolve_inner(zp, inner)
+            inner2 = _zip_resolve_inner(zp, inner, reader=zf)
             try:
                 info = zf.getinfo(inner2)
-                return ("zip", norm_vpath(zp), inner2, info.CRC, info.file_size, info.date_time)
+                return ("zip", norm_vpath(zp), generation, inner2, info.CRC, info.file_size, info.date_time)
             except KeyError:
                 # 署名が取れないときは ZIP + inner（正規化）の簡易署名で代用（キャッシュ精度は下がるが動作はする）
-                return ("zip", norm_vpath(zp), inner.lower())
-    else:
-        st = os.stat(path_or_uri)
-        return ("disk", norm_vpath(path_or_uri), st.st_mtime_ns, st.st_size)
+                return ("zip", norm_vpath(zp), generation, inner.lower())
+    return ("disk", norm_vpath(path_or_uri), *physical_archive_signature(path_or_uri))
 
-def _cache_get(path_or_uri):
-    key = norm_vpath(path_or_uri)
+def _image_source_signature(path_or_uri):
     try:
-        sig = _sig_for(path_or_uri)  # ← ここで getinfo が落ちることがある
-    except Exception as e:
-        log_debug(f"[img-cache] MISS key={key} (sig error: {e})")
+        return _sig_for(path_or_uri)
+    except Exception as error:
+        log_debug(f"[img-cache] MISS key={path_or_uri} (sig error: {error})")
         return None
 
-    item = _IMG_CACHE.get(key)
-    if item and item['sig'] == sig:
-        log_debug(f"[img-cache] HIT  key={key}")
-        _IMG_CACHE.move_to_end(key)
-        return item['img']
 
+def _image_cache_entry(path_or_uri, sig):
+    if sig is None:
+        return None
+    key = norm_vpath(path_or_uri)
+    with _IMG_CACHE_LOCK:
+        item = _IMG_CACHE.get(key)
+        if item is not None and item["sig"] == sig:
+            log_debug(f"[img-cache] HIT  key={key}")
+            _IMG_CACHE.move_to_end(key)
+            return item
     log_debug(f"[img-cache] MISS key={key}")
     return None
 
-def _cache_put(path_or_uri, img):
+
+def _cache_get(path_or_uri):
+    item = _image_cache_entry(path_or_uri, _image_source_signature(path_or_uri))
+    return item["img"] if item is not None else None
+
+
+def _cache_put(path_or_uri, img, *, copy_source=None, signature=None, source_generation=None):
     key = norm_vpath(path_or_uri)
-    sig = _sig_for(path_or_uri)
-    _IMG_CACHE[key] = {"sig": sig, "img": img}
-    _IMG_CACHE.move_to_end(key)
-    # ★ 追加：格納ログ & 現在サイズ
-    log_debug(f"[img-cache] PUT  key={key}  size={len(_IMG_CACHE)}/{_IMG_CACHE_MAX}")
-    while len(_IMG_CACHE) > _IMG_CACHE_MAX:
-        evk, _ = _IMG_CACHE.popitem(last=False)
-        log_debug(f"[img-cache] EVICT {evk}")
+    sig = _sig_for(path_or_uri) if signature is None else signature
+    with _IMG_CACHE_LOCK:
+        _IMG_CACHE[key] = {
+            "sig": sig, "img": img, "copy_source": copy_source,
+            "source_generation": source_generation,
+        }
+        _IMG_CACHE.move_to_end(key)
+        log_debug(f"[img-cache] PUT  key={key}  size={len(_IMG_CACHE)}/{_IMG_CACHE_MAX}")
+        while len(_IMG_CACHE) > _IMG_CACHE_MAX:
+            evk, _ = _IMG_CACHE.popitem(last=False)
+            log_debug(f"[img-cache] EVICT {evk}")
 
 def is_image_name(name: str) -> bool:
     return _ext(name) in IMAGE_EXTS
+
+
+def _load_editable_image(path):
+    signature = _image_source_signature(path)
+    item = _image_cache_entry(path, signature)
+    if item is not None:
+        return EditableSource(item["img"], item.get("copy_source"), item.get("source_generation"))
+    source = read_editable_source(path, physical=not is_zip_uri(path), open_image=open_image_any)
+    if signature is not None and _image_source_signature(path) == signature:
+        _cache_put(
+            path, source.image, copy_source=source.copy_source, signature=signature,
+            source_generation=source.generation,
+        )
+    return source
 
 def _register_mem_zip(parent_zip_path: str, inner_name: str) -> str:
     """
@@ -169,24 +208,23 @@ def _register_mem_zip(parent_zip_path: str, inner_name: str) -> str:
 
     inner_norm = (inner_name or "").replace("\\", "/")
 
-    outer_signature = _archive_cache_signature(parent_zip_path)
-
-    def load_inner_zip() -> tuple[str, bytes]:
-        with _lease_zip_cached(parent_zip_path) as zf:
-            # ケース非依存で実在名に解決
-            inner_real = _zip_resolve_inner(parent_zip_path, inner_norm)
+    with _ARCHIVE_READER_CACHE.lease_with_signature(
+        parent_zip_path, _open_zip_uncached, _archive_cache_signature,
+    ) as (zf, outer_signature):
+        def load_inner_zip() -> tuple[str, bytes]:
+            inner_real = _zip_resolve_inner(parent_zip_path, inner_norm, reader=zf)
             return inner_real, zf.read(inner_real)
 
-    with _MEM_ZIP_COMPAT_LOCK:
-        _MEM_ZIP_REGISTRY.counter = _MEM_ZIP_COUNTER
-        mem_id = _MEM_ZIP_REGISTRY.register(
-            parent_zip_path,
-            inner_norm,
-            outer_signature,
-            load_inner_zip,
-        )
-        _MEM_ZIP_COUNTER = _MEM_ZIP_REGISTRY.counter
-        return mem_id
+        with _MEM_ZIP_COMPAT_LOCK:
+            _MEM_ZIP_REGISTRY.counter = _MEM_ZIP_COUNTER
+            mem_id = _MEM_ZIP_REGISTRY.register(
+                parent_zip_path,
+                inner_norm,
+                outer_signature,
+                load_inner_zip,
+            )
+            _MEM_ZIP_COUNTER = _MEM_ZIP_REGISTRY.counter
+            return mem_id
 
 def _archive_cache_signature(zip_path: str):
     if isinstance(zip_path, str) and zip_path.startswith("memzip:"):
@@ -232,22 +270,21 @@ _open_zip_cached.cache_info = _ARCHIVE_READER_CACHE.cache_info
 
 
 @lru_cache(maxsize=32)
-def _zip_index_lower_cached(
-    zip_path: str,
-    archive_signature,
-) -> dict[str, str]:
-    """
-    zip内のエントリを小文字キーで引ける dict を返す。
-    { lower(name) : name(オリジナルケース) }
-    """
-    with _lease_zip_cached(zip_path) as zf:
-        # getinfoはケース完全一致なので、事前に名寄せテーブルを作る
-        return { name.lower(): name for name in zf.namelist() }
+def _zip_index_lower_cached(reader_ref) -> dict[str, str]:
+    return {name.lower(): name for name in reader_ref().namelist()}
 
 
-def _zip_index_lower(zip_path: str) -> dict[str, str]:
-    archive_signature = _archive_cache_signature(zip_path)
-    return _zip_index_lower_cached(zip_path, archive_signature)
+def _zip_index_lower(zip_path: str, *, reader=None) -> dict[str, str]:
+    if reader is None:
+        with _lease_zip_cached(zip_path) as leased:
+            return _zip_index_lower(zip_path, reader=leased)
+    # The caller holds the lease. The memoized index must not keep its reader alive.
+    try:
+        reader_ref = ref(reader)
+        hash(reader_ref)
+    except TypeError:
+        return {name.lower(): name for name in reader.namelist()}
+    return _zip_index_lower_cached(reader_ref)
 
 
 _zip_index_lower.cache_clear = _zip_index_lower_cached.cache_clear
@@ -308,31 +345,32 @@ def _cleanup_application_resources(thread_pool=None) -> bool:
         )
         return False
 
-    closed_image_ids: set[int] = set()
-    for item in tuple(_IMG_CACHE.values()):
+    with _IMG_CACHE_LOCK:
+        closed_image_ids: set[int] = set()
+        for item in tuple(_IMG_CACHE.values()):
+            try:
+                image = item.get("img") if isinstance(item, dict) else None
+                if image is None:
+                    continue
+                image_id = id(image)
+                if image_id in closed_image_ids:
+                    continue
+                closed_image_ids.add(image_id)
+                close = getattr(image, "close", None)
+                if callable(close):
+                    close()
+            except Exception as error:
+                _log_shutdown_cleanup_issue(
+                    f"[shutdown] image cleanup failed: {error!r}"
+                )
+
         try:
-            image = item.get("img") if isinstance(item, dict) else None
-            if image is None:
-                continue
-            image_id = id(image)
-            if image_id in closed_image_ids:
-                continue
-            closed_image_ids.add(image_id)
-            close = getattr(image, "close", None)
-            if callable(close):
-                close()
+            _IMG_CACHE.clear()
         except Exception as error:
             _log_shutdown_cleanup_issue(
-                f"[shutdown] image cleanup failed: {error!r}"
+                f"[shutdown] image cache cleanup failed: {error!r}"
             )
-
-    try:
-        _IMG_CACHE.clear()
-    except Exception as error:
-        _log_shutdown_cleanup_issue(
-            f"[shutdown] image cache cleanup failed: {error!r}"
-        )
-        return False
+            return False
 
     return True
 
@@ -342,14 +380,14 @@ def _install_application_cleanup(app) -> None:
     app.aboutToQuit.connect(_cleanup_application_resources)
 
 
-def _zip_resolve_inner(zip_path: str, inner: str) -> str:
+def _zip_resolve_inner(zip_path: str, inner: str, *, reader=None) -> str:
     """
     inner（大小文字が混ざっているかも）を、実在するオリジナルケースに解決。
     見つからなければ inner をそのまま返す（上位で KeyError を拾う）。
     """
     if not inner:
         return inner
-    idx = _zip_index_lower(zip_path)
+    idx = _zip_index_lower(zip_path, reader=reader)
     key = inner.replace("\\", "/").lower()
     return idx.get(key, inner)
 
@@ -511,7 +549,7 @@ def open_image_any(path_or_uri):
         zp, inner = parse_zip_uri(path_or_uri)
         with _lease_zip_cached(zp) as zf:
             # ★ ケース非依存に解決（ヒットすれば正しいオリジナル名が戻る）
-            inner2 = _zip_resolve_inner(zp, inner)
+            inner2 = _zip_resolve_inner(zp, inner, reader=zf)
             try:
                 with zf.open(inner2, "r") as f:   # ストリーミングで読む（中間コピー削減）
                     im = Image.open(f)
@@ -548,7 +586,7 @@ def make_fixed_thumbnail_any(path_or_uri, thumb_size=(80, 120)):
             zp, inner = parse_zip_uri(path_or_uri)
             with _lease_zip_cached(zp) as zf:
                 # ケース非依存に解決（見つかればオリジナル名に）
-                inner2 = _zip_resolve_inner(zp, inner)
+                inner2 = _zip_resolve_inner(zp, inner, reader=zf)
                 try:
                     f = zf.open(inner2, "r")
                 except KeyError:
@@ -2834,18 +2872,37 @@ class CropLabel(QtWidgets.QLabel):
     selectionMade = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
     fixedSelectionMade = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
     movedRect = QtCore.pyqtSignal(QtCore.QRect)
+    adjustmentFinished = QtCore.pyqtSignal(QtCore.QRect, bool)
+    selectionTranslated = QtCore.pyqtSignal(QtCore.QRect, bool)
+    fixedDragMoved = QtCore.pyqtSignal(QtCore.QRect)
+    fixedDragMoving = QtCore.pyqtSignal()
+    emptyDraft = QtCore.pyqtSignal()
+    hideCropActions = QtCore.pyqtSignal()
+    resetNudgeCounters = QtCore.pyqtSignal()
+    suspendNudge = QtCore.pyqtSignal()
+    resumeNudge = QtCore.pyqtSignal()
 
-    def __init__(self, mainwin):
+    drag_rect_img = CropRectProjection("draft")
+    fixed_crop_rect_img = CropRectProjection("fixed")
+    fixed_crop_rect_img_base = CropRectProjection("carry")
+
+    @property
+    def fixed_crop_mode(self):
+        return self._crop_state.snapshot.fixed_mode
+
+    @fixed_crop_mode.setter
+    def fixed_crop_mode(self, enabled):
+        self._crop_state.restore_projection("fixed_mode", bool(enabled))
+
+    def __init__(self, mainwin, *, crop_state=None):
         super().__init__(mainwin)
         self.mainwin = mainwin
+        self._crop_state = crop_state if crop_state is not None else CropState()
 
-        self.drag_rect_img = None
-        self.fixed_crop_rect_img = None    
         self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.drag_rect = None
         self.drag_origin = None
         self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
-        self.fixed_crop_mode = False
         self.fixed_crop_rect = None
         self.fixed_crop_size = None
         self.fixed_crop_drag_offset = None
@@ -3034,10 +3091,9 @@ class CropLabel(QtWidgets.QLabel):
                     self._aspect_handle  = h
                     self._aspect_primary = None
 
-                    if hasattr(self.mainwin, "_hide_action_panel"):
-                        if hasattr(self, "_maybe_suspend_nudge_for_drag"):
-                            self._maybe_suspend_nudge_for_drag()
-                        self.mainwin._hide_action_panel()
+                    if not (self.fixed_crop_mode and self._moving_fixed_rect):
+                        self.suspendNudge.emit()
+                    self.hideCropActions.emit()
 
                     if getattr(self, "_aspect_lock", False):
                         h2 = self._resize_handle
@@ -3067,8 +3123,7 @@ class CropLabel(QtWidgets.QLabel):
                     iy - self.fixed_crop_rect_img.top()
                 )
                 self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
-                if hasattr(self.mainwin, "_hide_action_panel"):
-                    self.mainwin._hide_action_panel()
+                self.hideCropActions.emit()
                 event.accept()
                 return
         # =====★ ここまで =====
@@ -3088,13 +3143,10 @@ class CropLabel(QtWidgets.QLabel):
             if event.button() == QtCore.Qt.MouseButton.LeftButton:
                 img_x, img_y = self.label_to_image_coords(pt.x(), pt.y())
                 self._drag_start_img = (img_x, img_y)
-                self.drag_rect_img = None
-                if hasattr(self.mainwin, "_hide_action_panel"):
-                    self.mainwin._hide_action_panel()
+                self._crop_state.edit_box(None)
+                self.hideCropActions.emit()
 
-            dlg = getattr(self.mainwin, "_nudge_overlay", None)
-            if dlg is not None and hasattr(dlg, "reset_counters"):
-                dlg.reset_counters()
+            self.resetNudgeCounters.emit()
 
             self._edge_lock_active = False
             self._edge_lock = {"left": False, "right": False, "top": False, "bottom": False}
@@ -3376,18 +3428,10 @@ class CropLabel(QtWidgets.QLabel):
 
             # ★ 固定枠をドラッグしたら、ActionPanel/Nudge の手動配置(=detached)を解除して
             #    以降の矢印キー移動で再び追従させる
-            try:
-                self.mainwin._action_panel_detached = False
-                self.mainwin._nudge_detached = False
-            except Exception:
-                pass
+            self.fixedDragMoving.emit()
 
             ix, iy = self.label_to_image_coords(pt.x(), pt.y())
             dx, dy = self._move_anchor_img or (0, 0)
-
-            img = getattr(self.mainwin, "image", None)
-            iw = getattr(img, "width",  0) or 0
-            ih = getattr(img, "height", 0) or 0
 
             r = QtCore.QRect(self.fixed_crop_rect_img)
             w, h = r.width(), r.height()
@@ -3400,11 +3444,7 @@ class CropLabel(QtWidgets.QLabel):
                 if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                     self.mainwin.show_crop_clip_notice()
 
-            self.fixed_crop_rect_img = QtCore.QRect(new_rect)
-            try:
-                self.mainwin._crop_rect_img = QtCore.QRect(new_rect)
-            except Exception:
-                pass
+            self._crop_state.edit_box(image_box(new_rect), fixed=True, confirm=True)
 
             x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
             x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
@@ -3413,41 +3453,7 @@ class CropLabel(QtWidgets.QLabel):
                 abs(x2 - x1) + 1, abs(y2 - y1) + 1
             )
 
-            # ラベル矩形も同期（描画・他UIの参照用）
-            try:
-                self.mainwin._crop_rect = QtCore.QRect(r_lbl)
-            except Exception:
-                pass
-
-            # ActionPanel は再生成せず位置だけ
-            panel = getattr(self.mainwin, "_action_panel", None)
-            if panel and panel.isVisible():
-                try:
-                    panel.move(self.mainwin._compute_action_panel_pos(r_lbl, True))
-                except Exception:
-                    pass
-
-            # Nudge は新旧ヘルパ互換で位置合わせ
-            ov = getattr(self.mainwin, "_nudge_overlay", None)
-            if ov and ov.isVisible():
-                gap = getattr(self.mainwin, "nudge_gap_px", 8)
-                try:
-                    if hasattr(self.mainwin, "_position_nudge_overlay_above_action"):
-                        self.mainwin._position_nudge_overlay_above_action(ov, gap=gap)
-                    else:
-                        self.mainwin._position_nudge_overlay(ov, gap=gap)
-                except Exception:
-                    pass
-
-            if hasattr(self.mainwin, "update_crop_size_label"):
-                self.mainwin.update_crop_size_label(self.mainwin._crop_rect_img, img_space=True)
-            if hasattr(self.mainwin, "safe_update_preview"):
-                QtCore.QTimer.singleShot(
-                    0,
-                    lambda: self.mainwin.safe_update_preview(self.mainwin._crop_rect_img)
-                )
-            elif hasattr(self.mainwin, "_schedule_preview"):
-                self.mainwin._schedule_preview(self.mainwin._crop_rect_img)
+            self.fixedDragMoved.emit(r_lbl)
 
             self.update()
             return
@@ -3503,13 +3509,13 @@ class CropLabel(QtWidgets.QLabel):
                     )
 
                 if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
-                    self.fixed_crop_rect_img = new_rect
+                    self._crop_state.edit_box(image_box(new_rect), fixed=True)
                     x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
                     x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
                     rect_label = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
                     self.fixedSelectionMade.emit(rect_label, pt)
                 elif self.drag_rect_img is not None:
-                    self.drag_rect_img = new_rect
+                    self._crop_state.edit_box(image_box(new_rect))
                     x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
                     x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
                     rect_label = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
@@ -3551,13 +3557,13 @@ class CropLabel(QtWidgets.QLabel):
             if self._constrain_enabled():
                 new_rect = self._clamp_edge_resize_rect(new_rect, clamp_handle)
             if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
-                self.fixed_crop_rect_img = new_rect
+                self._crop_state.edit_box(image_box(new_rect), fixed=True)
                 x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
                 x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
                 rect_label = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
                 self.fixedSelectionMade.emit(rect_label, pt)
             elif self.drag_rect_img is not None:
-                self.drag_rect_img = new_rect
+                self._crop_state.edit_box(image_box(new_rect))
                 x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
                 x2, y2 = self.image_to_label_coords(new_rect.right(), new_rect.bottom())
                 rect_label = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
@@ -3607,7 +3613,7 @@ class CropLabel(QtWidgets.QLabel):
                     new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
                     if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                         self.mainwin.show_crop_clip_notice()
-                self.fixed_crop_rect_img = QtCore.QRect(new_rect)
+                self._crop_state.edit_box(image_box(new_rect), fixed=True)
                 self.update()
                 x1, y1 = self.image_to_label_coords(self.fixed_crop_rect_img.left(),  self.fixed_crop_rect_img.top())
                 x2, y2 = self.image_to_label_coords(self.fixed_crop_rect_img.right(), self.fixed_crop_rect_img.bottom())
@@ -3618,28 +3624,26 @@ class CropLabel(QtWidgets.QLabel):
                 if not hasattr(self, '_drag_start_img') or self._drag_start_img is None:
                     x0, y0 = self.label_to_image_coords(pt.x(), pt.y())
                     self._drag_start_img = (x0, y0)
-                    self.drag_rect_img = None
-                    if hasattr(self.mainwin, "_hide_action_panel"):
-                        self.mainwin._hide_action_panel()
-                    dlg = getattr(self.mainwin, "_nudge_overlay", None)
-                    if dlg is not None and hasattr(dlg, "reset_counters"):
-                        dlg.reset_counters()
+                    self._crop_state.edit_box(None)
+                    self.hideCropActions.emit()
+                    self.resetNudgeCounters.emit()
 
                 img_x, img_y = self.label_to_image_coords(pt.x(), pt.y())
                 x1, y1 = self._drag_start_img
                 if getattr(self.mainwin, "multiple_lock_enabled", False):
                     mw = getattr(self.mainwin, "multiple_w", 64)
                     mh = getattr(self.mainwin, "multiple_h", 64)
-                    self.drag_rect_img = self._apply_multiple_and_keep_inside(x1, y1, img_x, img_y, mw, mh)
+                    new_rect = self._apply_multiple_and_keep_inside(x1, y1, img_x, img_y, mw, mh)
                 else:
                     if self._constrain_enabled():
-                        self.drag_rect_img = self._build_constrained_drag_rect(x1, y1, img_x, img_y)
+                        new_rect = self._build_constrained_drag_rect(x1, y1, img_x, img_y)
                     else:
                         left   = min(x1, img_x)
                         top    = min(y1, img_y)
                         right  = max(x1, img_x)
                         bottom = max(y1, img_y)
-                        self.drag_rect_img = QtCore.QRect(left, top, right - left, bottom - top)
+                        new_rect = QtCore.QRect(left, top, right - left, bottom - top)
+                self._crop_state.edit_box(image_box(new_rect))
 
                 self.update()
                 if self.drag_rect_img is not None and self.drag_rect_img.width() > 0 and self.drag_rect_img.height() > 0:
@@ -3648,13 +3652,8 @@ class CropLabel(QtWidgets.QLabel):
                     rect = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
                     self.movedRect.emit(rect)
                 else:
-                    try:
-                        self.mainwin._crop_rect = None
-                        self.mainwin._crop_rect_img = None
-                    except Exception:
-                        pass
-                    if hasattr(self.mainwin, "update_crop_size_label"):
-                        self.mainwin.update_crop_size_label(None)
+                    self._crop_state.confirm_selection(None)
+                    self.emptyDraft.emit()
 
         #  固定モードのホバーでカーソル更新 ===
         try:
@@ -3690,25 +3689,7 @@ class CropLabel(QtWidgets.QLabel):
             self.update()
             return
 
-        # ★ 手動で確定した固定矩形は「基準矩形」としても更新する
-        if is_fixed:
-            self.fixed_crop_rect_img_base = QtCore.QRect(rect_img)
-
-        # 3) _crop_rect_img を更新（プレビューが古くならないように先に反映）
-        try:
-            self.mainwin._crop_rect_img = QtCore.QRect(rect_img)
-        except Exception:
-            pass
-
-        if hasattr(self.mainwin, "update_crop_size_label"):
-            self.mainwin.update_crop_size_label(self.mainwin._crop_rect_img, img_space=True)
-        if hasattr(self.mainwin, "safe_update_preview"):
-            QtCore.QTimer.singleShot(
-                0,
-                lambda: self.mainwin.safe_update_preview(self.mainwin._crop_rect_img)
-            )
-        elif hasattr(self.mainwin, "_schedule_preview"):
-            self.mainwin._schedule_preview(self.mainwin._crop_rect_img)
+        self._crop_state.confirm_adjustment(image_box(rect_img), fixed=is_fixed)
 
         # 4) ラベル座標に変換（信号はラベル矩形で投げる実装に合わせる）
         x1, y1 = self.image_to_label_coords(rect_img.left(),  rect_img.top())
@@ -3719,30 +3700,7 @@ class CropLabel(QtWidgets.QLabel):
             abs(y2 - y1) + 1
         )
 
-        # --- ここから下を修正ポイントとして差し替え ---
-
-        # MainWindow と「ユーザーが中ボタンでパネルを隠したかどうか」のフラグ
-        mw = getattr(self, "mainwin", None) or self.window()
-        panel_hidden = bool(getattr(mw, "_panel_hidden_by_user", False)) if mw is not None else False
-
-        # 5) パネル再表示（ユーザーが「今はいらない」と言っているときは出さない）
-        if mw is not None and hasattr(mw, "show_action_panel") and not panel_hidden:
-            mw.show_action_panel(r_lbl, is_fixed)
-
-        # 5.5) Nudge オーバーレイがあれば、ActionPanel の少し上に寄せ直して前面へ
-        if mw is not None:
-            ov = getattr(mw, "_nudge_overlay", None)
-            # ★調整モードONかつ可視のとき、かつ「ユーザーが隠していない」場合だけ触る
-            if ov and ov.isVisible() and bool(getattr(mw, "_adjust_mode", False)) and not panel_hidden:
-                gap = getattr(mw, "nudge_gap_px", 4)
-                try:
-                    QtCore.QTimer.singleShot(
-                        0,
-                        lambda o=ov, g=gap: mw._position_nudge_overlay_above_action(o, g)
-                    )
-                    ov.raise_()
-                except Exception:
-                    pass
+        self.adjustmentFinished.emit(r_lbl, is_fixed)
 
         # ★ 5.9) （新）固定枠サイズを確定値に同期して保存
         if is_fixed:
@@ -3770,20 +3728,6 @@ class CropLabel(QtWidgets.QLabel):
             pt = event.position().toPoint()
         except AttributeError:
             pt = event.pos()
-
-        def _resume_nudge():
-            mw = getattr(self, "mainwin", None) or self.window()
-            if not mw or not hasattr(mw, "ensure_nudge_visibility"):
-                return
-
-            # ★ 中ボタントグルで「パネル類を隠した」状態では Nudge を勝手に復帰させない
-            if getattr(mw, "_panel_hidden_by_user", False):
-                return
-
-            try:
-                mw.ensure_nudge_visibility()   # ← _suspend_nudge_overlay(False) は使わない
-            except Exception:
-                pass
 
         # === 右ボタン解放：ジェスチャ終了（フォルダ表示中でも有効） ===
         if (event.button() == QtCore.Qt.MouseButton.RightButton
@@ -3834,14 +3778,10 @@ class CropLabel(QtWidgets.QLabel):
                 mods = QtCore.Qt.KeyboardModifier.NoModifier
 
             # ナビ実行（フォルダ/画像どちらでもサムネ行を移動 → メインに同期）
-            mw = getattr(self, "mainwin", None) or self.window()
+            navigate = getattr(self.mainwin, "navigate_from_gesture", None)
             try:
-                if mw and hasattr(mw, "navigate_from_gesture"):
-                    mw.navigate_from_gesture(direction=direction, modifiers=mods)
-                elif mw and hasattr(mw, "_move_thumb_focus"):
-                    mw._move_thumb_focus(+1 if direction > 0 else -1)
-                elif mw:
-                    (mw.show_next_image if direction > 0 else mw.show_prev_image)()
+                if navigate is not None:
+                    navigate(direction=direction, modifiers=mods)
             except Exception:
                 pass
 
@@ -3865,7 +3805,7 @@ class CropLabel(QtWidgets.QLabel):
 
             # プレースホルダ中は矢印、それ以外はクロスに戻す
             try:
-                if getattr(self.mainwin, "_placeholder_active", False):
+                if getattr(self.mainwin, "folder_placeholder_visible", False):
                     self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
                 else:
                     self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
@@ -3910,18 +3850,13 @@ class CropLabel(QtWidgets.QLabel):
 
                 # サイズが変わっていれば Nudge のカウンタをリセット
                 if size_changed:
-                    dlg = getattr(self.mainwin, "_nudge_overlay", None)
-                    if dlg is not None and hasattr(dlg, "reset_counters"):
-                        try:
-                            dlg.reset_counters()
-                        except Exception:
-                            pass
+                    self.resetNudgeCounters.emit()
 
                 # パネル＆Nudge再表示などの確定処理
                 self._finalize_adjust_interaction(pt)
 
                 # Nudge を復帰（寄せ直し＋再表示）
-                _resume_nudge()
+                self.resumeNudge.emit()
 
                 event.accept()
                 return
@@ -3940,14 +3875,10 @@ class CropLabel(QtWidgets.QLabel):
 
 
                 # ★ 非調整モードで手動移動した固定矩形も基準矩形として更新
-                try:
-                    if getattr(self, "fixed_crop_mode", False) and getattr(self, "fixed_crop_rect_img", None) is not None:
-                        self.fixed_crop_rect_img_base = QtCore.QRect(self.fixed_crop_rect_img)
-                except Exception:
-                    pass
+                self._crop_state.remember_fixed()
 
                 # Nudge を復帰
-                _resume_nudge()
+                self.resumeNudge.emit()
 
                 event.accept()
                 return
@@ -4018,7 +3949,7 @@ class CropLabel(QtWidgets.QLabel):
             self._hovering_fixed_rect = bool(r and r.contains(pt))
 
             # Nudge を復帰
-            _resume_nudge()
+            self.resumeNudge.emit()
             return
 
         # --- 通常ドラッグの確定 ---
@@ -4035,7 +3966,7 @@ class CropLabel(QtWidgets.QLabel):
             self.update()
 
             # Nudge を復帰
-            _resume_nudge()
+            self.resumeNudge.emit()
             return
 
     def wheelEvent(self, event):
@@ -4054,48 +3985,43 @@ class CropLabel(QtWidgets.QLabel):
         # 左ボタン押下中にラベルへ入ってきたときの処理だが、
         # いまカーソルが微調整ダイアログ上なら何もしない（= ダイアログのドラッグを妨げない）
         if QtWidgets.QApplication.mouseButtons() & QtCore.Qt.MouseButton.LeftButton:
-            dlg = getattr(self.mainwin, "_nudge_overlay", None)
-            if dlg and dlg.isVisible():
-                gp = QtGui.QCursor.pos()  # グローバル座標
-                if dlg.geometry().contains(gp):
-                    super().enterEvent(event)
-                    return
+            hit_nudge = getattr(self.mainwin, "nudge_overlay_contains", None)
+            if hit_nudge is not None and hit_nudge(QtGui.QCursor.pos()):
+                super().enterEvent(event)
+                return
 
             # ここから従来の処理（開始点記録＋パネル隠す 等）
             pos = self.mapFromGlobal(QtGui.QCursor.pos())
             img_x0, img_y0 = self.label_to_image_coords(pos.x(), pos.y())
             self._drag_start_img = (img_x0, img_y0)
-            self.drag_rect_img = None
+            self._crop_state.edit_box(None)
 
-            try:
-                self.mainwin._hide_action_panel()
-            except Exception:
-                pass
-
-            dlg = getattr(self.mainwin, "_nudge_overlay", None) or getattr(self.mainwin, "_nudge_overlay", None)
-            if dlg is not None and hasattr(dlg, "reset_counters"):
-                dlg.reset_counters()
+            self.hideCropActions.emit()
+            self.resetNudgeCounters.emit()
 
             self.update()
 
         super().enterEvent(event)
 
     def clear_rubberBand(self):
+        self._crop_state.edit_box(None)
+        self._reset_drag_display()
+        # ★ボタンも消す（固定枠モードなら _hide_action_panel 内で無視される）
+        self.hideCropActions.emit()
+
+    def _reset_drag_display(self):
         self.drag_rect = None
         self.drag_origin = None
-        self.drag_rect_img = None 
         self.update()
-        # ★ボタンも消す（固定枠モードなら _hide_action_panel 内で無視される）
-        if hasattr(self.mainwin, "_hide_action_panel"):
-            self.mainwin._hide_action_panel()
 
     def clear_fixed_crop(self):
-        self.fixed_crop_mode = False
+        self._crop_state.clear_fixed()
+        self._reset_fixed_display()
+
+    def _reset_fixed_display(self):
         self.fixed_crop_rect = None
         self.fixed_crop_size = None
         self.fixed_crop_drag_offset = None
-        self.fixed_crop_rect_img = None
-        self.fixed_crop_rect_img_base = None   # ★追加
         self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
         self._hovering_fixed_rect = False
         self.update()
@@ -4117,11 +4043,8 @@ class CropLabel(QtWidgets.QLabel):
         log_debug(f"[coord] image_to_label in=({gx},{gy})")
 
         init_x, init_y, pm_w, pm_h, vr = self._current_geometry()
-        px = float(gx) * (pm_w / float(img_w))
-        py = float(gy) * (pm_h / float(img_h))
-
-        lx = int(round((px - vr.x()) + init_x))
-        ly = int(round((py - vr.y()) + init_y))
+        transform = ViewTransform((img_w, img_h), (pm_w, pm_h), (init_x, init_y), (vr.x(), vr.y()))
+        lx, ly = transform.image_to_label(gx, gy)
         log_debug(
             f"[coord] image_to_label out=({lx},{ly}) "
             f"pm=({pm_w}x{pm_h}) init=({init_x},{init_y}) "
@@ -4215,49 +4138,8 @@ class CropLabel(QtWidgets.QLabel):
         if bounds is None:
             return QtCore.QRect(rect), False
 
-        r = QtCore.QRect(rect)
-        if r.isNull():
-            return QtCore.QRect(r), False
-
-        left = int(r.left())
-        top = int(r.top())
-        right = int(r.right())
-        bottom = int(r.bottom())
-
-        # まずサイズ維持でスライド吸収
-        if left < bounds.left():
-            shift = bounds.left() - left
-            left += shift
-            right += shift
-        if right > bounds.right():
-            shift = right - bounds.right()
-            left -= shift
-            right -= shift
-        if top < bounds.top():
-            shift = bounds.top() - top
-            top += shift
-            bottom += shift
-        if bottom > bounds.bottom():
-            shift = bottom - bounds.bottom()
-            top -= shift
-            bottom -= shift
-
-        # それでも入らない分だけ最後にクリップ
-        clipped = False
-        new_left = max(left, bounds.left())
-        new_top = max(top, bounds.top())
-        new_right = min(right, bounds.right())
-        new_bottom = min(bottom, bounds.bottom())
-        if (new_left, new_top, new_right, new_bottom) != (left, top, right, bottom):
-            clipped = True
-
-        if new_right < new_left:
-            new_right = new_left
-        if new_bottom < new_top:
-            new_bottom = new_top
-
-        nr = QtCore.QRect(QtCore.QPoint(int(new_left), int(new_top)), QtCore.QPoint(int(new_right), int(new_bottom)))
-        return nr, clipped
+        box, clipped = image_box(rect).fitted_inside(image_box(bounds))
+        return image_qrect(box), clipped
 
     def _effective_resize_handle_from_cross(
         self,
@@ -4430,11 +4312,8 @@ class CropLabel(QtWidgets.QLabel):
         log_debug(f"[coord] label_to_image in=({lx},{ly})")
 
         init_x, init_y, pm_w, pm_h, vr = self._current_geometry()
-        px = float(vr.x() + (float(lx) - init_x))
-        py = float(vr.y() + (float(ly) - init_y))
-
-        gx = int(round(px * (float(img_w) / pm_w)))
-        gy = int(round(py * (float(img_h) / pm_h)))
+        transform = ViewTransform((img_w, img_h), (pm_w, pm_h), (init_x, init_y), (vr.x(), vr.y()))
+        gx, gy = transform.label_to_image(lx, ly)
         log_debug(
             f"[coord] label_to_image out=({gx},{gy}) "
             f"pm=({pm_w}x{pm_h}) init=({init_x},{init_y}) "
@@ -4447,7 +4326,7 @@ class CropLabel(QtWidgets.QLabel):
         if r_img is None:
             return None
         x1, y1 = self.image_to_label_coords(r_img.left(),  r_img.top())
-        x2, y2 = self.image_to_label_coords(r_img.right(), r_img.bottom())
+        x2, y2 = self.image_to_label_coords(r_img.x() + r_img.width(), r_img.y() + r_img.height())
         return QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
     
     def _fixed_rect_labelcoords(self) -> QtCore.QRect | None:
@@ -4459,17 +4338,6 @@ class CropLabel(QtWidgets.QLabel):
         x2, y2 = self.image_to_label_coords(self.fixed_crop_rect_img.left() + self.fixed_crop_rect_img.width(),
                                             self.fixed_crop_rect_img.top()  + self.fixed_crop_rect_img.height())
         return QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)) 
-
-    def _maybe_suspend_nudge_for_drag(self):
-        """ドラッグ中に微調整パネルを一時非表示にするかの判定。
-        固定モードの矩形移動中だけは隠さない。"""
-        mw = getattr(self, "mainwin", None) or self.window()
-        if not mw or not hasattr(mw, "_suspend_nudge_overlay"):
-            return
-        # ★例外：固定モードで矩形移動中は隠さない
-        if self.fixed_crop_mode and getattr(self, "_moving_fixed_rect", False):
-            return
-        mw._suspend_nudge_overlay(True)
 
     def _drag_rect_labelcoords(self) -> QtCore.QRect | None:
         if self.drag_rect_img is None:
@@ -4533,10 +4401,10 @@ class CropLabel(QtWidgets.QLabel):
         """
         固定切り出し枠を画像中央に配置し、ズーム・パン状態でも正しくラベル上に表示
         """
-        self.fixed_crop_mode = True
         self.fixed_crop_size = crop_size
 
         if self.mainwin.image is None:
+            self._crop_state.enable_fixed_mode()
             self.fixed_crop_rect = None
             self.update()
             return
@@ -4552,9 +4420,9 @@ class CropLabel(QtWidgets.QLabel):
         clipped = False
         if self._constrain_enabled():
             new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
-            if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-                self.mainwin.show_crop_clip_notice()
-        self.fixed_crop_rect_img = QtCore.QRect(new_rect)
+        self._crop_state.start_fixed(image_box(new_rect))
+        if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
+            self.mainwin.show_crop_clip_notice()
         try:
             self.fixed_crop_size = (int(self.fixed_crop_rect_img.width()), int(self.fixed_crop_rect_img.height()))
         except Exception:
@@ -4694,7 +4562,6 @@ class CropLabel(QtWidgets.QLabel):
                     rect, clipped = self._adjust_existing_rect_into_image(rect)
                     if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                         self.mainwin.show_crop_clip_notice()
-                self.fixed_crop_rect_img = QtCore.QRect(rect)
                 is_fixed = True
 
         # --- 通常ドラッグ矩形：画像座標で平行移動 ---
@@ -4709,16 +4576,11 @@ class CropLabel(QtWidgets.QLabel):
                     rect, clipped = self._adjust_existing_rect_into_image(rect)
                     if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
                         self.mainwin.show_crop_clip_notice()
-                self.drag_rect_img = QtCore.QRect(rect)
-                is_fixed = False
 
-        # --- 矢印キーで何か動かした場合のみ、こちら側でUI同期（シグナルは出さない） ---
+        # 矢印による移動は従来の矩形確定Signalを発行しない。
         if moved and rect is not None:
             # 1) メイン側の“現在の矩形（画像座標）”を同期
-            try:
-                self.mainwin._crop_rect_img = QtCore.QRect(rect)
-            except Exception:
-                pass
+            self._crop_state.edit_box(image_box(rect), fixed=is_fixed, confirm=True)
 
             # 2) ラベル座標へ変換（right()/bottom() を使い +1 で幅/高に一致）
             x1, y1 = self.image_to_label_coords(rect.left(),  rect.top())
@@ -4726,62 +4588,7 @@ class CropLabel(QtWidgets.QLabel):
             label_rect = QtCore.QRect(min(x1, x2), min(y1, y2),
                                     abs(x2 - x1) + 1, abs(y2 - y1) + 1)
 
-            # 3) 内部のラベル矩形も保持（描画側が参照する場合の保険）
-            try:
-                self.mainwin._crop_rect = QtCore.QRect(label_rect)
-            except Exception:
-                pass
-
-            # 4) 保存パネル(ActionPanel)は再生成せず位置だけ更新
-            panel = getattr(self.mainwin, "_action_panel", None)
-            if (
-                panel
-                and panel.isVisible()
-                and not getattr(self.mainwin, "_action_panel_detached", False)
-            ):
-                try:
-                    panel.move(self.mainwin._compute_action_panel_pos(label_rect, is_fixed))
-                except Exception:
-                    pass
-
-            # 5) 微調整パネル(MovableNudgePanel)は「自動追従モード」のときだけ再配置
-            ov = getattr(self.mainwin, "_nudge_overlay", None)
-            if (
-                ov
-                and ov.isVisible()
-                and not getattr(self.mainwin, "_nudge_detached", False)
-            ):
-                try:
-                    gap = getattr(self.mainwin, "nudge_gap_px", 4)
-                    if hasattr(self.mainwin, "_position_nudge_overlay_above_action"):
-                        # ActionPanel に吸着（内部でグローバル座標化＆画面端クランプ）
-                        self.mainwin._position_nudge_overlay_above_action(ov, gap)
-                    else:
-                        # フォールバック（万一ヘルパが無い場合のみ）
-                        if panel and panel.isVisible():
-                            ag = panel.frameGeometry()
-                            ov.move(QtCore.QPoint(ag.left(), ag.top() - ov.height() - gap))
-                        else:
-                            anchor = self.mapToGlobal(QtCore.QPoint(label_rect.right(), label_rect.top()))
-                            x = anchor.x() - ov.width() + 4
-                            y = anchor.y() - ov.height() - gap
-                            ov.move(QtCore.QPoint(x, y))
-                except Exception:
-                    pass
-
-            # 6) サイズ表示・プレビュー更新（画像外OK。必要に応じてクリップは内部で）
-            try:
-                if hasattr(self.mainwin, "update_crop_size_label"):
-                    self.mainwin.update_crop_size_label(self.mainwin._crop_rect_img, img_space=True)
-            except Exception:
-                pass
-            try:
-                if hasattr(self.mainwin, "safe_update_preview"):
-                    QtCore.QTimer.singleShot(0, lambda: self.mainwin.safe_update_preview(self.mainwin._crop_rect_img))
-                elif hasattr(self.mainwin, "_schedule_preview"):
-                    self.mainwin._schedule_preview(self.mainwin._crop_rect_img)
-            except Exception:
-                pass
+            self.selectionTranslated.emit(label_rect, is_fixed)
 
             # 7) 自分で描画更新して終了（イベントはここで止める）
             self.update()
@@ -4942,33 +4749,45 @@ class CropLabel(QtWidgets.QLabel):
         self._gesture_path = QtGui.QPainterPath()
         self.update()
 
+@dataclass(frozen=True)
+class _ThumbnailJob:
+    row: int
+    path: str
+    key: str
+    generation: int
+    size: tuple[int, int]
+    revision: int
+    cached: tuple[object, bytes] | None
+
+
 class _ThumbTask(QtCore.QRunnable):
-    def __init__(self, fn, row):
+    def __init__(self, fn, row, job=None):
         super().__init__()
         self.fn = fn
         self.row = row
+        self.job = job
 
     def run(self):
-        self.fn(self.row)
+        self.fn(self.job if self.job is not None else self.row)
 
 class _DirOverlayTask(QtCore.QRunnable):
     """
     フォルダ/zip内の画像から“1枚だけ”をPNGにして dirOverlayReady を投げる（軽量版）
     ※ 超巨大画像はプレビューをあきらめてスキップする
     """
-    def __init__(self, model, row: int, path: str, gen: int):
+    def __init__(self, model, job: _ThumbnailJob):
         super().__init__()
         self.model = model
-        self.row = row
-        self.path = path
-        self.gen = gen
+        self.job = job
+        self.row = job.row
+        self.path = job.path
 
     def run(self):
         from PIL import Image, ImageOps
         from io import BytesIO
 
         # ★ フォルダが切り替わっていたら即終了
-        if self.gen != getattr(self.model, "_gen", 0):
+        if not self.model._job_is_current(self.job):
             return
 
         # ★ 計測開始
@@ -4986,7 +4805,7 @@ class _DirOverlayTask(QtCore.QRunnable):
             """dirpath 直下に画像が無ければ、子フォルダをたどりながら再帰的に 1 枚探す"""
 
             # ★ フォルダ切り替え後は探索自体を打ち切る
-            if self.gen != getattr(self.model, "_gen", 0):
+            if not self.model._job_is_current(self.job):
                 return None
 
             if depth > max_depth:
@@ -5021,7 +4840,7 @@ class _DirOverlayTask(QtCore.QRunnable):
 
             for sub in dirs:
                 # ★ ここでも世代が変わってたら即やめる
-                if self.gen != getattr(self.model, "_gen", 0):
+                if not self.model._job_is_current(self.job):
                     return None
                 pick = first_image_recursive(sub, depth + 1, max_depth)
                 if pick:
@@ -5035,13 +4854,13 @@ class _DirOverlayTask(QtCore.QRunnable):
             return  # 何も無ければ何もしない
 
         # ★ 画像を開く前にも一応チェック（フォルダ切り替え済みなら無駄仕事しない）
-        if self.gen != getattr(self.model, "_gen", 0):
+        if not self.model._job_is_current(self.job):
             _dbg_time(f"[overlay] end   row={self.row} path={self.path} (gen changed before open)", t0)
             return
 
         # サムネイルサイズから、オーバーレイ用の最大ピクセルを決める
         try:
-            max_px = max(self.model.thumb_size)
+            max_px = max(self.job.size)
             max_px = max(256, min(512, int(max_px * 1.2)))
         except Exception:
             max_px = 256
@@ -5053,7 +4872,7 @@ class _DirOverlayTask(QtCore.QRunnable):
                 zp, inner = parse_zip_uri(pick)
                 with _lease_zip_cached(zp) as zf:
                     # ケース非依存名を解決
-                    inner2 = _zip_resolve_inner(zp, inner)
+                    inner2 = _zip_resolve_inner(zp, inner, reader=zf)
                     try:
                         f = zf.open(inner2, "r")
                     except KeyError:
@@ -5068,7 +4887,7 @@ class _DirOverlayTask(QtCore.QRunnable):
                             return
 
                         # ★ ここでも途中でフォルダ変わってたらやめる
-                        if self.gen != getattr(self.model, "_gen", 0):
+                        if not self.model._job_is_current(self.job):
                             _dbg_time(f"[overlay] end   row={self.row} path={self.path} (gen changed mid-zip)", t0)
                             return
 
@@ -5087,7 +4906,7 @@ class _DirOverlayTask(QtCore.QRunnable):
                     _dbg_time(f"[overlay] end   row={self.row} path={self.path} (huge file)", t0)
                     return
 
-                if self.gen != getattr(self.model, "_gen", 0):
+                if not self.model._job_is_current(self.job):
                     _dbg_time(f"[overlay] end   row={self.row} path={self.path} (gen changed mid-file)", t0)
                     return
 
@@ -5118,15 +4937,13 @@ class _DirOverlayTask(QtCore.QRunnable):
             return
 
         # ★ emit 直前にも世代チェック（切り替え後のゴミを飛ばす）
-        if self.gen != getattr(self.model, "_gen", 0):
+        if not self.model._job_is_current(self.job):
             _dbg_time(f"[overlay] end   row={self.row} path={self.path} (gen changed before emit)", t0)
             return
 
         # 3) モデルへ通知（UIスレッド側で _apply_dir_overlay → _compose_folder_pm が走る）
         try:
-            self.model.dirOverlayReady.emit(
-                self.row, self.path, png_bytes, self.gen
-            )
+            self.model._overlayJobReady.emit(self.job, png_bytes)
         except Exception:
             # モデルが既に破棄されている等
             pass
@@ -5139,6 +4956,9 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
     thumbReady = QtCore.pyqtSignal(int, str, bytes, int)  # row, path, png, gen
     dirReady = QtCore.pyqtSignal(int, str)                # ベースのフォルダ絵を即時セット
     dirOverlayReady = QtCore.pyqtSignal(int, str, bytes, int)  # 中身プレビューPNGが出来たら上書き
+    _imageJobReady = QtCore.pyqtSignal(object, bytes, object)
+    _directoryJobReady = QtCore.pyqtSignal(object)
+    _overlayJobReady = QtCore.pyqtSignal(object, bytes)
 
     # 共有キャッシュ（パス→(mtime, QPixmap)）
     _cache: dict[str, tuple[object, bytes]] = {}
@@ -5151,10 +4971,10 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         self._pool = QtCore.QThreadPool.globalInstance()  # 共有プールを使う
 
-        # 共有キャッシュ、保留行、強制再生成フラグ
+        # キャッシュと保留行はモデルのスレッドで更新する。
         self._cache: dict[str, tuple[object, bytes]] = {}
         self._pending_rows: set[int] = set()
-        self._force_rebuild: set[str] = set()
+        self._revisions: dict[str, int] = {}
 
         # ★ このモデル“インスタンス”に固有の世代トークン
         #    （新インスタンスごとに変わればOK。加算式は不要）
@@ -5162,8 +4982,37 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         # サムネ完成シグナル（row, path, png_bytes, gen）
         self.thumbReady.connect(self._apply_thumb)
-        self.dirReady.connect(self._set_dir_thumb)
+        self._imageJobReady.connect(self._finish_thumb)
+        self._directoryJobReady.connect(self._finish_directory)
+        self._overlayJobReady.connect(self._finish_overlay)
         self.dirOverlayReady.connect(self._apply_dir_overlay) 
+
+    def _make_thumb_job(self, row: int) -> _ThumbnailJob:
+        path = self.image_list[row]
+        key = norm_vpath(path)
+        return _ThumbnailJob(
+            row, path, key, self._gen, tuple(self.thumb_size),
+            self._revisions.get(key, 0), self._cache.get(key),
+        )
+
+    def _job_is_current(self, job: _ThumbnailJob) -> bool:
+        paths = self.image_list
+        return (
+            job.generation == self._gen
+            and job.size == tuple(self.thumb_size)
+            and job.revision == self._revisions.get(job.key, 0)
+            and 0 <= job.row < len(paths)
+            and paths[job.row] == job.path
+        )
+
+    def _queue_thumb(self, row: int) -> None:
+        job = self._make_thumb_job(row)
+        self._pending_rows.add(row)
+        try:
+            self._pool.start(_ThumbTask(self._generate_thumb, row, job))
+        except Exception:
+            self._pending_rows.discard(row)
+            raise
 
     def invalidate_path(self, path: str):
         # VFS/zip:// も壊さない統一キー
@@ -5172,51 +5021,19 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
         except Exception:
             key = path
 
-        # 既存キャッシュ破棄＆次の1回は強制再生成
-        try:
-            self._cache.pop(key, None)
-            self._force_rebuild.add(key)
-        except Exception:
-            pass
+        self._cache.pop(key, None)
+        self._revisions[key] = self._revisions.get(key, 0) + 1
 
-        # row を“同じ正規化キー”で探す
-        row = -1
-        try:
-            for i, p in enumerate(self.image_list):
-                try:
-                    if norm_vpath(p) == key:
-                        row = i
-                        break
-                except Exception:
-                    if p == path:
-                        row = i
-                        break
-        except Exception:
-            row = -1
-
-        if row < 0:
-            return
-
-        # 既存スロットを空にして再キュー
-        try:
-            if 0 <= row < len(self.thumbnails):
-                self.thumbnails[row] = None
-        except Exception:
-            pass
-
-        try:
-            self._pending_rows.discard(row)
-            self._pending_rows.add(row)
-            self._pool.start(_ThumbTask(self._generate_thumb, row))
-        except Exception:
-            pass
-
-        # 表示更新通知
-        try:
+        for row, candidate in enumerate(self.image_list):
+            if norm_vpath(candidate) != key:
+                continue
+            self.thumbnails[row] = None
+            try:
+                self._queue_thumb(row)
+            except Exception as error:
+                log_debug("[thumb] invalidate queue failed:", error)
             idx = self.index(row, 0)
             self.dataChanged.emit(idx, idx, [QtCore.Qt.ItemDataRole.DecorationRole])
-        except Exception:
-            pass
 
     def _system_dir_icon(self, path: str) -> QtGui.QIcon:
         """サムネ用：フォルダ or zip のアイコンを返す
@@ -5267,25 +5084,29 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         return ico
 
-    @QtCore.pyqtSlot(int, str)
-    def _set_dir_thumb(self, row: int, path: str):
-        # モデル更新中のズレをガード
-        if not (0 <= row < len(self.image_list)):
-            return
-        if self.image_list[row] != path:
+    @QtCore.pyqtSlot(object)
+    def _finish_directory(self, job: _ThumbnailJob):
+        if not self._job_is_current(job):
             return
 
         # まずは“フォルダだけ”の絵を即時反映
-        pm = self._compose_folder_pm(path, None)   # ★ overlay なし
-        self.thumbnails[row] = pm
-        idx = self.index(row, 0)
+        pm = self._compose_folder_pm(job.path, None)
+        self.thumbnails[job.row] = pm
+        idx = self.index(job.row, 0)
         self.dataChanged.emit(idx, idx, [QtCore.Qt.ItemDataRole.DecorationRole])
+        self.dirReady.emit(job.row, job.path)
 
         # 中身プレビュー（フォルダ内の画像から1枚作る）を非同期で作成 → 後で上書き
-        try:
-            self._pool.start(_DirOverlayTask(self, row, path, self._gen))
-        except Exception:
-            pass
+        if self._job_is_current(job):
+            try:
+                self._pool.start(_DirOverlayTask(self, job))
+            except Exception as error:
+                log_debug("[thumb] overlay queue failed:", error)
+
+    @QtCore.pyqtSlot(object, bytes)
+    def _finish_overlay(self, job: _ThumbnailJob, png_bytes: bytes):
+        if self._job_is_current(job):
+            self.dirOverlayReady.emit(job.row, job.path, png_bytes, job.generation)
         
     @QtCore.pyqtSlot(int, str, bytes, int)
     def _apply_dir_overlay(self, row: int, path: str, png_bytes: bytes, gen: int):
@@ -5372,12 +5193,15 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         return pm
 
-    def _generate_thumb(self, row: int):
-        if not (0 <= row < len(self.image_list)):
+    def _generate_thumb(self, job: _ThumbnailJob | int):
+        if isinstance(job, int):
+            if not (0 <= job < len(self.image_list)):
+                return
+            job = self._make_thumb_job(job)
+        if not self._job_is_current(job):
             return
 
-        path = self.image_list[row]
-        key = norm_vpath(path)
+        row, path, key = job.row, job.path, job.key
 
         try:
             is_dir = vfs_is_dir(path)
@@ -5386,7 +5210,7 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         if is_dir:
             # ★ フォルダ／圧縮ファイルアイコンは別経路（オーバーレイ側）で処理
-            self.dirReady.emit(row, path)
+            self._directoryJobReady.emit(job)
             return
 
         # --- ここからは“画像ファイル”だけ ---
@@ -5404,46 +5228,38 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
             sig = None
 
         # キャッシュヒットチェック
-        if key not in self._force_rebuild:
-            cached = self._cache.get(key)
-            if sig is not None and cached and cached[0] == sig:
-                # 通常の「署名一致ヒット」
-                png_bytes = cached[1]
-                log_debug(f"[thumb] HIT  row={row} key={key}")
-                self.thumbReady.emit(row, path, png_bytes, self._gen)
-                _dbg_time(f"[thumb] gen end (HIT) row={row} key={key}", t0)
-                return
-
-            # ★ 署名が取れなかった（sig is None）場合でも、
-            #    一度キャッシュしてある絵があればそれをそのまま再利用する。
-            #    → 物理ファイルが消えていても「最後に見えていたサムネ」を維持できる。
-            if sig is None and cached:
-                png_bytes = cached[1]
-                log_debug(f"[thumb] HIT(reuse) row={row} key={key} (sig=None)")
-                self.thumbReady.emit(row, path, png_bytes, self._gen)
-                _dbg_time(f"[thumb] gen end (HIT-reuse) row={row} key={key}", t0)
-                return
+        cached = job.cached
+        # 消えたファイルは同じサイズで最後に見えていたサムネを維持する。
+        if cached is not None and (sig is None or cached[0] == sig):
+            self._imageJobReady.emit(job, cached[1], None)
+            _dbg_time(f"[thumb] gen end (HIT) row={row} key={key}", t0)
+            return
 
         log_debug(f"[thumb] MISS row={row} key={key} sig={sig}")
 
         # サムネ生成（画像のみ）
         try:
-            img = make_fixed_thumbnail_any(path, self.thumb_size)
+            img = make_fixed_thumbnail_any(path, job.size)
         except Exception:
             from PIL import Image
-            img = Image.new("RGB", self.thumb_size, (60, 60, 60))
+            img = Image.new("RGB", job.size, (60, 60, 60))
 
         from io import BytesIO
-        bio = BytesIO()
-        img.save(bio, format="PNG")
-        png_bytes = bio.getvalue()
+        with img, BytesIO() as bio:
+            img.save(bio, format="PNG")
+            png_bytes = bio.getvalue()
 
-        if sig is not None:
-            self._cache[key] = (sig, png_bytes)
-            log_debug(f"[thumb] PUT  row={row} key={key}")
-
-        self.thumbReady.emit(row, path, png_bytes, self._gen)
+        self._imageJobReady.emit(job, png_bytes, sig)
         _dbg_time(f"[thumb] gen end (MISS) row={row} key={key}", t0)
+
+    @QtCore.pyqtSlot(object, bytes, object)
+    def _finish_thumb(self, job: _ThumbnailJob, png_bytes: bytes, sig):
+        if not self._job_is_current(job):
+            return
+        if sig is not None:
+            self._cache[job.key] = (sig, png_bytes)
+            log_debug(f"[thumb] PUT  row={job.row} key={job.key}")
+        self.thumbReady.emit(job.row, job.path, png_bytes, job.generation)
 
     @QtCore.pyqtSlot(int, str, bytes, int)
     def _apply_thumb(self, row: int, path: str, png_bytes: bytes, gen: int) -> None:
@@ -5517,9 +5333,7 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
                 # ★ジョブ投入も“範囲内の行だけ”
                 if row not in self._pending_rows:
-                    self._pending_rows.add(row)
-                    # ワーカは row 番号に依存するので、投入前にもう一度行/パスを固定化しておくのが堅い
-                    self._pool.start(_ThumbTask(self._generate_thumb, row))
+                    self._queue_thumb(row)
                 return QtGui.QIcon(placeholder)
 
             return QtGui.QIcon(thumb)
@@ -5576,7 +5390,8 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
 
         # リストを差し替え（外部参照を断つため必ず list() でコピー）
         self.image_list = list(image_list)
-        if thumb_size is not None:
+        if thumb_size is not None and tuple(thumb_size) != tuple(self.thumb_size):
+            self._cache.clear()
             self.thumb_size = thumb_size
 
         # 表示用サムネ配列と、進行中フラグをリセット
@@ -5586,11 +5401,7 @@ class ThumbnailListModel(QtCore.QAbstractListModel):
         except Exception:
             self._pending_rows = set()
 
-        # 強制再生成フラグはクリア
-        try:
-            self._force_rebuild.clear()
-        except Exception:
-            self._force_rebuild = set()
+        self._revisions.clear()
 
         self.endResetModel()
 
@@ -5750,9 +5561,11 @@ class InfoBanner(QtWidgets.QFrame):
 class CropperApp(QtWidgets.QMainWindow):
     # 取り扱う画像拡張子のリスト
     IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff', '.webp')
+    _crop_rect_img = CropRectProjection("confirmed")
    
     def __init__(self):
         super().__init__()
+        self._crop_state = CropState()
         self._suspend_chain_clear = 0
 
         # 欠損画像処理用のフラグ
@@ -5783,29 +5596,20 @@ class CropperApp(QtWidgets.QMainWindow):
         ini_path = os.path.join(config_dir, "settings.ini")
 
         self.settings = QtCore.QSettings(ini_path, QtCore.QSettings.Format.IniFormat)
-    
-        self.overwrite_mode   = bool(self.settings.value("overwrite_mode", False, type=bool))
+        initial = StartupSettings.read(self.settings)
+        self.overwrite_mode = initial.overwrite_mode
 
-        self.show_save_dialog_on_load = bool(self.settings.value("show_save_dialog_on_load", False, type=bool))
-        self.save_dest_mode  = str(self.settings.value("save_dest_mode", "same"))
-        self.save_custom_dir = str(self.settings.value("save_custom_dir", "", type=str))
+        self.show_save_dialog_on_load = initial.show_save_dialog_on_load
+        self.save_dest_mode = initial.save_dest_mode
+        self.save_custom_dir = initial.save_custom_dir
         # 現在の保存先表示を初期化
         self.save_folder = str(getattr(self, "save_folder", ""))
 
-        self.thumb_scroll_step = int(self.settings.value("thumb_scroll_step", 50,   type=int))
-        self.hq_zoom          = bool(self.settings.value("hq_zoom", False,          type=bool))
-
-        # ★ ループ状態を設定から復元（なければ False）
-        self._thumb_loop_enabled = bool(self.settings.value("thumb_loop_enabled", False, type=bool))
-
-        # 矩形を画像内に制限（設定から復元。なければ OFF）
-        self.constrain_crop_to_image = bool(
-            self.settings.value("constrain_crop_to_image", False, type=bool)
-        )
-
-        self.alpha_output_format = self.settings.value("alpha_output_format", "png", type=str).lower()
-        if self.alpha_output_format not in ("png", "webp"):
-            self.alpha_output_format = "png"
+        self.thumb_scroll_step = initial.thumb_scroll_step
+        self.hq_zoom = initial.hq_zoom
+        self._thumb_loop_enabled = initial.thumb_loop_enabled
+        self.constrain_crop_to_image = initial.constrain_crop_to_image
+        self.alpha_output_format = initial.alpha_output_format
 
         # --- DnD後の保存先ダイアログ遅延用フラグ（Explorerフリーズ回避） ---
         self._defer_save_dialog_once = False   # ← ここに追加
@@ -6720,7 +6524,7 @@ class CropperApp(QtWidgets.QMainWindow):
         info_layout.addWidget(self.btn_next)
 
         # --- 画像表示用 CropLabel ---
-        self.label = CropLabel(self)
+        self.label = CropLabel(self, crop_state=self._crop_state)
         # --- プレースホルダ用フラグ初期化 & ダブルクリック監視 ---
         self._placeholder_active = False
         self._placeholder_path = ""
@@ -6765,8 +6569,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
         # === ここから追加: サムネ用ナビバー（戻る／進む／上へ） ===
         # 履歴状態
-        self._nav_history: list[str] = []
-        self._nav_pos: int = -1
+        self._folder_history = FolderHistory()
         # === nav debug / epoch ===
         self._nav_epoch = 0        # open_folder を呼ぶたびに ++
         self._nav_debug = True     # True でログを出す（不要になったら False）
@@ -7001,6 +6804,17 @@ class CropperApp(QtWidgets.QMainWindow):
         self.label.selectionMade.connect(self.on_crop)
         self.label.fixedSelectionMade.connect(self.on_fixed_crop_move)
         self.label.movedRect.connect(self.on_crop_rect_moved)
+        self.label.adjustmentFinished.connect(self._on_label_adjustment_finished)
+        self.label.selectionTranslated.connect(self._track_translated_crop)
+        self.label.fixedDragMoved.connect(
+            lambda rect: self._track_translated_crop(rect, True, dragging=True),
+        )
+        self.label.fixedDragMoving.connect(self._reattach_crop_panels)
+        self.label.emptyDraft.connect(self._clear_empty_crop_display)
+        self.label.hideCropActions.connect(self._hide_action_panel)
+        self.label.resetNudgeCounters.connect(self._reset_nudge_counters)
+        self.label.suspendNudge.connect(lambda: self._suspend_nudge_overlay(True))
+        self.label.resumeNudge.connect(self._resume_nudge_after_crop_input)
 
         # 制約メニュー（シンプル：32 / 64 だけ）
         constraint_menu = menubar.addMenu("スナップ単位")
@@ -7079,10 +6893,11 @@ class CropperApp(QtWidgets.QMainWindow):
         def _apply_current_multiple_to_dragrect():
             if self.multiple_lock_enabled and getattr(self.label, "drag_rect_img", None) is not None:
                 r = self.label.drag_rect_img
-                self.label.drag_rect_img = self.label._apply_multiple_and_keep_inside(
+                rect = self.label._apply_multiple_and_keep_inside(
                     r.left(), r.top(), r.right(), r.bottom(),
                     self.multiple_w, self.multiple_h
                 )
+                self._crop_state.edit_box(image_box(rect))
                 self.label.update()
 
         def _reset_edge_lock_state():
@@ -7931,14 +7746,6 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception as e:
             log_debug(f"[open-folder] failed: {e}")
 
-    def _open_save_folder_link(self, href: str):
-        try:
-            path = QtCore.QUrl(href).toLocalFile() or href
-            if path and os.path.isdir(path):
-                os.startfile(path)  # Windows Explorerで開く
-        except Exception as e:
-            log_debug(f"[open-folder] failed: {e}")
-
     def _open_explorer_select(self, target: str) -> None:
         """Windows Explorer で target を開く。ファイルなら選択状態にする。"""
         try:
@@ -8228,9 +8035,9 @@ class CropperApp(QtWidgets.QMainWindow):
         event.ignore()
 
 
-    def open_image_from_path(self, file_path, *, focus_in_browser: bool = False):
+    def open_image_from_path(self, file_path, *, focus_in_browser: bool = False) -> bool:
         if not file_path:
-            return
+            return False
 
         # --- VFSセーフな正規化（ここが肝） ---
         file_path = norm_vpath(file_path)       # ← zip:// を壊さない正規化
@@ -8361,21 +8168,17 @@ class CropperApp(QtWidgets.QMainWindow):
             r_lbl = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1) + 1, abs(y2 - y1) + 1)
 
             if is_fixed:
-                self.label.fixed_crop_mode = True
-                self.label.fixed_crop_rect_img = QtCore.QRect(rect_img)
+                self._crop_state.restore_selection(
+                    image_box(rect_img), fixed=True, remember=not rect_img.isNull(),
+                )
                 try:
                     self.label._sync_fixed_size_from_rect()
-                except Exception:
-                    pass
-                try:
-                    self._sync_fixed_rect_base_to_current()
                 except Exception:
                     pass
                 if hasattr(self, "show_action_panel"):
                     self.show_action_panel(r_lbl, True)
             else:
-                self._crop_rect_img = QtCore.QRect(rect_img)
-                self.label.drag_rect_img = QtCore.QRect(rect_img)
+                self._crop_state.restore_selection(image_box(rect_img), fixed=False)
                 self._crop_rect = QtCore.QRect(r_lbl)
                 if hasattr(self, "show_action_panel"):
                     self.show_action_panel(r_lbl, False)
@@ -8557,7 +8360,7 @@ class CropperApp(QtWidgets.QMainWindow):
                     except Exception:
                         pass
 
-                self.load_image_by_index(self.current_index)
+                loaded_path = self.load_image_by_index(self.current_index)
             finally:
                 self._suspend_chain_clear -= 1
 
@@ -8575,7 +8378,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 try:
                     cur_fixed = getattr(self.label, "fixed_crop_rect_img", None)
                     if getattr(self.label, "fixed_crop_mode", False) and cur_fixed is not None and not cur_fixed.isNull():
-                        self.label.fixed_crop_rect_img_base = QtCore.QRect(cur_fixed)
+                        self._crop_state.remember_fixed()
                         log_debug(
                             "[open/light] restored fixed rect base =",
                             tuple(self.label.fixed_crop_rect_img_base.getRect())
@@ -8613,7 +8416,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 pass
 
             log_debug("[open] done (light path)")
-            return
+            return bool(loaded_path and norm_vpath(loaded_path) == file_path)
 
         # ===== ここから“モデル作り直し”ルート =====
         log_debug("[open] heavy path: rebuild model")
@@ -8766,7 +8569,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 pass
 
         # 5) 画像を読み込む
-        self.load_image_by_index(self.current_index)
+        loaded_path = self.load_image_by_index(self.current_index)
 
         # --- サムネ選択同期（パス一致で安全に）---
         try:
@@ -8859,24 +8662,11 @@ class CropperApp(QtWidgets.QMainWindow):
             pass
         # === 画像を直接読み込んだケースの履歴を正規化（重複や「進む」側を排除） ===
         try:
-            if not hasattr(self, "_nav_history"):
-                self._nav_history = []
-            if not hasattr(self, "_nav_pos"):
-                self._nav_pos = -1
+            if getattr(self, "folder", None):
+                def absolute_folder(path):
+                    return os.path.normcase(os.path.abspath(path))
 
-            cur_dir = os.path.normcase(os.path.abspath(self.folder)) if getattr(self, "folder", None) else None
-            if cur_dir:
-                # 進む側が残っていたら切り捨て
-                if 0 <= self._nav_pos < len(self._nav_history) - 1:
-                    self._nav_history = self._nav_history[:self._nav_pos + 1]
-
-                # 末尾と同じパスは追加しない（重複防止）
-                if not self._nav_history or os.path.normcase(os.path.abspath(self._nav_history[-1])) != cur_dir:
-                    self._nav_history.append(cur_dir)
-
-                # 現在位置を必ず末尾に合わせる
-                self._nav_pos = len(self._nav_history) - 1
-
+                self._folder_history.visit(absolute_folder(self.folder), absolute_folder)
             # ボタン更新（ここで“進む”が必ずグレーアウトになる）
             self._update_nav_buttons()
         except Exception:
@@ -8891,6 +8681,7 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception:
             pass
         log_debug("[open] done (heavy path)")
+        return bool(loaded_path and norm_vpath(loaded_path) == file_path)
     
     def _prefetch_neighbors(self):
         """現在の画像の前後を image_list から素直に先読みして LRU に入れる。"""
@@ -8907,8 +8698,7 @@ class CropperApp(QtWidgets.QMainWindow):
                     hit = _cache_get(p)
                     if hit is None:
                         try:
-                            im = open_image_any(p) # ← 実際に開いて
-                            _cache_put(p, im)      # ← LRU へ
+                            _load_editable_image(p)
                             log_debug(f"[img-cache] PREFETCH {p}")
                         except Exception as e:
                             log_debug(f"[img-cache] prefetch skip: {p}: {e}")
@@ -8922,25 +8712,12 @@ class CropperApp(QtWidgets.QMainWindow):
             return
 
         cur = lv.currentIndex()
-        row = cur.row() if cur.isValid() else (0 if m.rowCount() > 0 else -1)
-        if row < 0:
+        new_row = adjacent_thumbnail_row(
+            cur.row() if cur.isValid() else None, m.rowCount(), delta,
+            loop=bool(getattr(self, "_thumb_loop_enabled", False)),
+        )
+        if new_row is None:
             return
-
-        count = m.rowCount()
-        if count <= 0:
-            return
-
-        new_row = row + delta
-        loop_on = bool(getattr(self, "_thumb_loop_enabled", False))
-        if loop_on:
-            if new_row < 0:
-                new_row = count - 1
-            elif new_row >= count:
-                new_row = 0
-        else:
-            new_row = max(0, min(count - 1, new_row))
-            if new_row == row:
-                return
 
         idx = m.index(new_row, 0)
 
@@ -9258,29 +9035,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
             # ====== 8) 履歴の更新（戻る/進む） ======
             if not _from_history:
-                # 初期化（保険）
-                if not hasattr(self, "_nav_history"):
-                    self._nav_history = []
-                    self._nav_pos = -1
-
-                # 「進む」側の枝は切る（分岐を捨てる）
-                if 0 <= self._nav_pos < len(self._nav_history) - 1:
-                    self._nav_history = self._nav_history[:self._nav_pos + 1]
-
-                # 正規化して重複 push を回避（C:\ と C:/ の揺れも吸収）
-                cur_norm  = self._norm_path(dir_path)
-                last_norm = self._norm_path(self._nav_history[-1]) if self._nav_history else None
-
-                if last_norm != cur_norm:
-                    self._nav_history.append(dir_path)
-                    self._nav_pos = len(self._nav_history) - 1
-                    if getattr(self, "_nav_debug", False):
-                        log_debug(f"[nav] push -> pos={self._nav_pos} path={dir_path}")
-                else:
-                    # 同じ場所なら pos を末尾に寄せるだけ（重複 push しない）
-                    self._nav_pos = len(self._nav_history) - 1
-                    if getattr(self, "_nav_debug", False):
-                        log_debug(f"[nav] skip-dup -> pos={self._nav_pos} path={dir_path}")
+                self._record_folder_visit(dir_path)
 
             # ====== 9) 表示更新 ======
             if self.image_list:
@@ -9561,7 +9316,7 @@ class CropperApp(QtWidgets.QMainWindow):
             return
         super().keyPressEvent(event)
 
-    def load_image_by_index(self, idx, *, _chain_all_ok: bool = False):
+    def load_image_by_index(self, idx, *, _chain_all_ok: bool = False) -> str | None:
         """
         idx 番目の画像を読み込んで表示する。
         「全てOK」を押した場合は、その時点で image_list に含まれている
@@ -9574,7 +9329,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self.label._pan_offset_x = 0
         self.label._pan_offset_y = 0
         self._crop_rect = None
-        self._crop_rect_img = None
+        self._crop_state.confirm_selection(None)
         self.crop_size_label.setText("0 x 0")
 
         # === 内部リセット区間：チェーン解放を一時停止 ===
@@ -9775,16 +9530,7 @@ class CropperApp(QtWidgets.QMainWindow):
         # ② ファイルが存在する通常ルート
         # =========================================================
         try:
-            im = _cache_get(file_path)
-            if im is None:
-                # ★ 初回は実際に開く（zip:// は open_image_any がメモリ展開）
-                im = open_image_any(file_path)
-                # ★ キャッシュに保管（以後は再デコード不要）
-                _cache_put(file_path, im)
-
-            # 従来どおり表示用に RGBA 化して保持
-            img = im.convert("RGBA") if im.mode in ("P", "PA") else im
-            self.image = img.copy()
+            self._set_editable_image(file_path)
             self._base_pixmap_dirty = True
             self._scaled_pixmap = None
             self._scaled_key = None
@@ -9880,6 +9626,7 @@ class CropperApp(QtWidgets.QMainWindow):
         else:
             text = "保存先: "
         self.set_save_text(text)
+        return file_path
 
     def _count_images_on_disk(self, folder: str) -> int:
         """フォルダ直下の画像ファイル数を数える（拡張子は既存の集合を尊重）。"""
@@ -10394,20 +10141,17 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 pass
     
+    def _record_folder_visit(self, path: str, *, up: bool = False) -> None:
+        added = self._folder_history.visit(path, self._norm_path)
+        if getattr(self, "_nav_debug", False):
+            action = "push" if added else "skip-dup"
+            if up:
+                action += "(up)"
+            log_debug(f"[nav] {action} -> pos={self._folder_history.position} path={path}")
+
     def _update_nav_buttons(self):
-        # 履歴が無ければ初期化
-        if not hasattr(self, "_nav_history"):
-            self._nav_history = []
-        if not hasattr(self, "_nav_pos"):
-            self._nav_pos = -1
-
-        hist = self._nav_history
-        pos  = int(self._nav_pos)
-
-        # ◀ 戻る / ▶ 進む は「0 <= pos」の下限チェックが重要
-        can_back = (0 <= pos - 1)
-        can_fwd  = (0 <= pos < len(hist) - 1)
-
+        can_back = self._folder_history.can_go_back
+        can_fwd = self._folder_history.can_go_forward
         # 親フォルダがあるか（zip:// を含め VFS 全対応）
         cur_dir = getattr(self, "folder", "") or ""
         if cur_dir:
@@ -10429,17 +10173,14 @@ class CropperApp(QtWidgets.QMainWindow):
         if hasattr(self, "btn_nav_loop"): self.btn_nav_loop.setEnabled(True)
 
     def _nav_go(self, delta: int):
-        new_pos = self._nav_pos + int(delta)
-        if 0 <= new_pos < len(self._nav_history):
-            self._nav_pos = new_pos
-
+        if self._folder_history.move(int(delta)):
             # ★ 位置が変わった瞬間にまず反映
             try:
                 self._update_nav_buttons()
             except Exception:
                 pass
 
-            target = self._nav_history[self._nav_pos]
+            target = self._folder_history.current
             src = "back" if int(delta) < 0 else "forward"
             self.open_folder(target, _from_history=True, _src=src)
 
@@ -10545,25 +10286,7 @@ class CropperApp(QtWidgets.QMainWindow):
             return
 
         # --- 履歴に「上へ」を push（進む側を切る & 連続重複を回避） ---
-        if not hasattr(self, "_nav_history"):
-            self._nav_history = []
-            self._nav_pos = -1
-
-        if 0 <= self._nav_pos < len(self._nav_history) - 1:
-            self._nav_history = self._nav_history[:self._nav_pos + 1]
-
-        parent_norm = self._norm_path(parent)
-        last_norm = self._norm_path(self._nav_history[-1]) if self._nav_history else None
-
-        if last_norm != parent_norm:
-            self._nav_history.append(parent)
-            self._nav_pos = len(self._nav_history) - 1
-            if getattr(self, "_nav_debug", False):
-                log_debug(f"[nav] push(up) -> pos={self._nav_pos} path={parent}")
-        else:
-            self._nav_pos = len(self._nav_history) - 1
-            if getattr(self, "_nav_debug", False):
-                log_debug(f"[nav] skip-dup(up) -> pos={self._nav_pos} path={parent}")
+        self._record_folder_visit(parent, up=True)
 
         # ★ 履歴が変わった瞬間にまず反映
         try:
@@ -11515,49 +11238,7 @@ class CropperApp(QtWidgets.QMainWindow):
         
         self._record_batch_transform("flip_h")
 
-        img_w = self.image.width
-
-        # 画像座標の QRect を左右反転させるヘルパ
-        def mirror_rect(rect):
-            if rect is None:
-                return None
-            if hasattr(rect, "isNull") and rect.isNull():
-                return None
-
-            x = int(rect.left())
-            y = int(rect.top())
-            w = max(0, int(rect.width()))
-            h = max(0, int(rect.height()))
-            if w <= 0 or h <= 0:
-                return None
-
-            # 左右反転：新しい left = W - (old_left + width)
-            new_left = img_w - (x + w)
-
-            # ★ 画像内クランプはしない（はみ出しを維持）
-            return QtCore.QRect(new_left, y, w, h)
-
-        # 2) 画像座標の矩形を左右反転
-        fixed_rect = mirror_rect(getattr(self.label, "fixed_crop_rect_img", None))
-        drag_rect  = mirror_rect(getattr(self.label, "drag_rect_img", None))
-        crop_rect  = mirror_rect(getattr(self, "_crop_rect_img", None))
-
-        if fixed_rect is not None:
-            # 固定枠モードの矩形
-            self.label.fixed_crop_rect_img = QtCore.QRect(fixed_rect)
-            # ★ 基準矩形 fixed_crop_rect_img_base は更新しない
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(fixed_rect)
-        elif drag_rect is not None:
-            # 通常ドラッグの矩形
-            self.label.drag_rect_img = QtCore.QRect(drag_rect)
-            self.label.fixed_crop_rect_img = None
-            self._crop_rect_img = QtCore.QRect(drag_rect)
-        else:
-            # 念のため _crop_rect_img だけ生きているケースも反転
-            self.label.fixed_crop_rect_img = None
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(crop_rect) if crop_rect is not None else None
+        self._crop_state.transform_current("flip_h", self.image.size)
 
         # 3) ピクスマップ再生成 & 再描画
         self._base_pixmap_dirty = True
@@ -11610,49 +11291,7 @@ class CropperApp(QtWidgets.QMainWindow):
         
         self._record_batch_transform("flip_v")
 
-        img_h = self.image.height
-
-        # 画像座標の QRect を上下反転させるヘルパ
-        def flip_rect(rect):
-            if rect is None:
-                return None
-            if hasattr(rect, "isNull") and rect.isNull():
-                return None
-
-            x = int(rect.left())
-            y = int(rect.top())
-            w = max(0, int(rect.width()))
-            h = max(0, int(rect.height()))
-            if w <= 0 or h <= 0:
-                return None
-
-            # 上下反転：新しい top = H - (old_top + height)
-            new_top = img_h - (y + h)
-
-            # ★ 画像内クランプはしない（はみ出しを維持）
-            return QtCore.QRect(x, new_top, w, h)
-
-        # 2) 画像座標の矩形を上下反転
-        fixed_rect = flip_rect(getattr(self.label, "fixed_crop_rect_img", None))
-        drag_rect  = flip_rect(getattr(self.label, "drag_rect_img", None))
-        crop_rect  = flip_rect(getattr(self, "_crop_rect_img", None))
-
-        if fixed_rect is not None:
-            # 固定枠モードの矩形
-            self.label.fixed_crop_rect_img = QtCore.QRect(fixed_rect)
-            # ★ 基準矩形 fixed_crop_rect_img_base は更新しない
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(fixed_rect)
-        elif drag_rect is not None:
-            # 通常ドラッグの矩形
-            self.label.drag_rect_img = QtCore.QRect(drag_rect)
-            self.label.fixed_crop_rect_img = None
-            self._crop_rect_img = QtCore.QRect(drag_rect)
-        else:
-            # 念のため _crop_rect_img だけ生きているケースも反転
-            self.label.fixed_crop_rect_img = None
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(crop_rect) if crop_rect is not None else None
+        self._crop_state.transform_current("flip_v", self.image.size)
 
         # 3) ピクスマップ再生成 & 再描画
         self._base_pixmap_dirty = True
@@ -11718,47 +11357,7 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception:
             pass
 
-        # --- 元画像サイズ & 元の矩形を取得 ---
-        old_w, old_h = self.image.size
-
-        fixed_rect = getattr(self.label, "fixed_crop_rect_img", None)
-        drag_rect  = getattr(self.label, "drag_rect_img", None)
-        crop_rect  = getattr(self, "_crop_rect_img", None)
-
-        def rot_rect_90(rect):
-            """画像座標の QRect を90度回転させる（軸に沿ったまま）。"""
-            if rect is None:
-                return None
-            try:
-                r = QtCore.QRect(rect).normalized()
-            except Exception:
-                return None
-
-            x = int(r.x())
-            y = int(r.y())
-            w = max(0, int(r.width()))
-            h = max(0, int(r.height()))
-            if w <= 0 or h <= 0:
-                return None
-
-            if direction == "left":
-                # 反時計回り90°
-                # 新しい左上: x' = y, y' = old_w - (x + w)
-                new_left = y
-                new_top  = old_w - (x + w)
-                new_w, new_h = h, w
-            else:
-                # 時計回り90°
-                # 新しい左上: x' = old_h - (y + h), y' = x
-                new_left = old_h - (y + h)
-                new_top  = x
-                new_w, new_h = h, w
-
-            return QtCore.QRect(new_left, new_top, new_w, new_h)
-
-        new_fixed = rot_rect_90(fixed_rect)
-        new_drag  = rot_rect_90(drag_rect)
-        new_crop  = rot_rect_90(crop_rect)
+        old_size = self.image.size
 
         # --- 画像本体を回転 ---
         try:
@@ -11768,20 +11367,8 @@ class CropperApp(QtWidgets.QMainWindow):
             QtWidgets.QApplication.beep()
             return
 
-        # --- 回転後の矩形を書き戻し ---
-        if new_fixed is not None:
-            self.label.fixed_crop_rect_img = QtCore.QRect(new_fixed)
-            # ★ 基準矩形 fixed_crop_rect_img_base は更新しない
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(new_fixed)
-        elif new_drag is not None:
-            self.label.drag_rect_img = QtCore.QRect(new_drag)
-            self.label.fixed_crop_rect_img = None
-            self._crop_rect_img = QtCore.QRect(new_drag)
-        else:
-            self.label.fixed_crop_rect_img = None
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(new_crop) if new_crop is not None else None
+        operation = "rot_left_90" if direction == "left" else "rot_right_90"
+        self._crop_state.transform_current(operation, old_size)
 
         # --- ピクスマップ再生成 & 再描画 ---
         self._base_pixmap_dirty = True
@@ -11911,7 +11498,7 @@ class CropperApp(QtWidgets.QMainWindow):
             pass
 
         # 次回クリックで選択モデルが反映されるように破棄
-        self.bg_manager = None
+        self._release_background_manager()
 
         # ログだけ出す（ツールチップは _update_bg_remove_button_enabled に任せる）
         try:
@@ -11926,6 +11513,15 @@ class CropperApp(QtWidgets.QMainWindow):
             self._update_bg_remove_button_enabled()
         except Exception:
             pass
+
+    def _release_background_manager(self) -> None:
+        manager = self.bg_manager
+        self.bg_manager = None
+        if manager is not None:
+            try:
+                manager.close()
+            except Exception as error:
+                log_debug("[BG] background manager cleanup failed:", repr(error))
 
     def _install_bg_model_menu(self, menubar: QtWidgets.QMenuBar):
         """メニューバーに『背景切り抜きモデル』メニューを追加"""
@@ -12194,17 +11790,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 self.image = pil_out
 
                 # ★矩形も「新しい画像全体」に追従させる
-                new_full = QtCore.QRect(0, 0, self.image.width, self.image.height)
-                self._crop_rect_img = QtCore.QRect(new_full)
-                try:
-                    if getattr(self.label, "fixed_crop_mode", False):
-                        self.label.fixed_crop_rect_img = QtCore.QRect(new_full)
-                        self.label.drag_rect_img = None
-                    else:
-                        self.label.drag_rect_img = QtCore.QRect(new_full)
-                        self.label.fixed_crop_rect_img = None
-                except Exception:
-                    pass
+                self._crop_state.cover_new_image(CropBox(0, 0, self.image.width, self.image.height))
 
                 log_debug(f"[BG] apply rect+trim: box={box}")
 
@@ -12229,11 +11815,9 @@ class CropperApp(QtWidgets.QMainWindow):
                     if r is not None:
                         bounds = QtCore.QRect(0, 0, self.image.width, self.image.height)
                         r = r.intersected(bounds)
-                        self._crop_rect_img = QtCore.QRect(r)
-                        if getattr(self.label, "fixed_crop_mode", False):
-                            self.label.fixed_crop_rect_img = QtCore.QRect(r)
-                        else:
-                            self.label.drag_rect_img = QtCore.QRect(r)
+                        self._crop_state.edit_box(
+                            image_box(r), fixed=self._crop_state.snapshot.fixed_mode, confirm=True,
+                        )
                 except Exception:
                     pass
 
@@ -12468,6 +12052,79 @@ class CropperApp(QtWidgets.QMainWindow):
             self.update_crop_size_label(self._crop_rect_img, img_space=True)
             QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
 
+    @property
+    def folder_placeholder_visible(self):
+        return self._placeholder_active
+
+    def nudge_overlay_contains(self, point: QtCore.QPoint) -> bool:
+        overlay = getattr(self, "_nudge_overlay", None)
+        return bool(overlay and overlay.isVisible() and overlay.geometry().contains(point))
+
+    def _reset_nudge_counters(self):
+        overlay = getattr(self, "_nudge_overlay", None)
+        if overlay is not None:
+            try:
+                overlay.reset_counters()
+            except Exception:
+                pass
+
+    def _resume_nudge_after_crop_input(self):
+        if not self._panel_hidden_by_user:
+            try:
+                self.ensure_nudge_visibility()
+            except Exception:
+                pass
+
+    def _reattach_crop_panels(self):
+        self._action_panel_detached = False
+        self._nudge_detached = False
+
+    def _clear_empty_crop_display(self):
+        self._crop_rect = None
+        self.update_crop_size_label(None)
+
+    def _track_translated_crop(self, label_rect: QtCore.QRect, is_fixed: bool, *, dragging=False):
+        self._crop_rect = QtCore.QRect(label_rect)
+        panel = self._action_panel
+        if panel and panel.isVisible() and (dragging or not self._action_panel_detached):
+            try:
+                panel.move(self._compute_action_panel_pos(label_rect, is_fixed))
+            except Exception:
+                pass
+
+        overlay = getattr(self, "_nudge_overlay", None)
+        if overlay and overlay.isVisible() and (dragging or not self._nudge_detached):
+            try:
+                gap = getattr(self, "nudge_gap_px", 8 if dragging else 4)
+                self._position_nudge_overlay_above_action(overlay, gap=gap)
+            except Exception:
+                pass
+
+        try:
+            self.update_crop_size_label(self._crop_rect_img, img_space=True)
+        except Exception:
+            pass
+        QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
+
+    def _on_label_adjustment_finished(self, label_rect: QtCore.QRect, is_fixed: bool) -> None:
+        self.update_crop_size_label(self._crop_rect_img, img_space=True)
+        QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
+        if self._panel_hidden_by_user:
+            return
+
+        self.show_action_panel(label_rect, is_fixed)
+        overlay = getattr(self, "_nudge_overlay", None)
+        if overlay and overlay.isVisible() and self._adjust_mode:
+            gap = getattr(self, "nudge_gap_px", 4)
+            try:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._position_nudge_overlay_above_action(overlay, gap),
+                )
+                overlay.raise_()
+            except Exception:
+                pass
+
     def on_crop(self, rect, mouse_pos):
         # ★ 新しい通常矩形が確定したので、パネル追従フラグを必ずリセット
         #    （Nudge が出ている/いない、ActionPanel だけ、に関係なく復活させる）
@@ -12485,7 +12142,7 @@ class CropperApp(QtWidgets.QMainWindow):
         # ★ ここが重要：画像座標は round-trip せず drag_rect_img をそのまま使う
         img_rect = getattr(self.label, "drag_rect_img", None)
         if img_rect is not None:
-            self._crop_rect_img = QtCore.QRect(img_rect)
+            self._crop_state.confirm_selection(image_box(img_rect))
             if bool(getattr(self, "constrain_crop_to_image", False)):
                 try:
                     self._apply_current_crop_constrain(notify=False)
@@ -12496,8 +12153,9 @@ class CropperApp(QtWidgets.QMainWindow):
             gx1, gy1 = self.label.label_to_image_coords(rect.left(), rect.top())
             gx2, gy2 = self.label.label_to_image_coords(rect.left() + rect.width(),
                                                         rect.top() + rect.height())
-            self._crop_rect_img = QtCore.QRect(min(gx1, gx2), min(gy1, gy2),
-                                               abs(gx2 - gx1), abs(gy2 - gy1))
+            self._crop_state.confirm_selection(
+                CropBox.from_size(min(gx1, gx2), min(gy1, gy2), abs(gx2 - gx1), abs(gy2 - gy1))
+            )
 
         # 以降は“画像座標”の矩形で統一して使う
         self.update_crop_size_label(self._crop_rect_img, img_space=True)
@@ -12515,7 +12173,7 @@ class CropperApp(QtWidgets.QMainWindow):
         img_rect = getattr(self.label, "fixed_crop_rect_img", None)
         if img_rect is None:
             return
-        self._crop_rect_img = QtCore.QRect(img_rect)
+        self._crop_state.confirm_selection(image_box(img_rect))
         if bool(getattr(self, "constrain_crop_to_image", False)):
             try:
                 self._apply_current_crop_constrain(notify=False)
@@ -12601,48 +12259,6 @@ class CropperApp(QtWidgets.QMainWindow):
                 self._position_nudge_overlay_above_action(
                     ov, gap=getattr(self, "nudge_gap_px", 4)
                 )
-
-    def open_nudge_overlay(self):
-        """微調整パネルを ActionPanel の少し上に出す。既存があれば再利用してカウンタ維持。"""
-        dlg = getattr(self, "_nudge_overlay", None)
-
-        # 既存があればそれを“そのまま”再表示（作り直さない）
-        if dlg is not None:
-            try:
-                gap = getattr(self, "nudge_gap_px", 4)
-                # ActionPanel の直上に寄せ直す
-                self._position_nudge_overlay_above_action(dlg, gap)
-            except Exception:
-                pass
-            dlg.show()
-            dlg.raise_()
-            return
-
-        # ここに来るのは「まだ一度も作っていない」場合だけ
-        dlg = MovableNudgePanel(self, self.nudge_edge)
-        self._nudge_overlay = dlg
-
-        # 比率固定＆基準サイズの同期
-        if hasattr(dlg, "set_aspect_button_state"):
-            dlg.set_aspect_button_state(bool(getattr(self.label, "_aspect_lock", False)))
-        base_wh = getattr(self.label, "_aspect_base_wh", None)
-        if hasattr(dlg, "update_aspect_base"):
-            dlg.update_aspect_base(base_wh)
-
-        # 閉じられたときだけ参照クリア（hide のときはクリアしない）
-        dlg.destroyed.connect(lambda *_: setattr(self, "_nudge_overlay", None))
-
-        # 初回の位置決め→表示
-        gap = getattr(self, "nudge_gap_px", 4)
-        QtCore.QTimer.singleShot(0, lambda d=dlg, g=gap: self._position_nudge_overlay_above_action(d, g))
-        dlg.show(); dlg.raise_()
-        def close_nudge_overlay(self):
-            for name in ("_nudge_overlay",):
-                w = getattr(self, name, None)
-                if w is not None:
-                    try: w.close()
-                    except Exception: pass
-                    finally: setattr(self, name, None)
 
     def _position_nudge_overlay(self, dlg, gap=8):
         panel = getattr(self, "_action_panel", None)
@@ -12828,10 +12444,7 @@ class CropperApp(QtWidgets.QMainWindow):
         if on and not getattr(self.label, "fixed_crop_mode", False) and getattr(self.label, "drag_rect_img", None):
             r = QtCore.QRect(self.label.drag_rect_img)
 
-            self.label.fixed_crop_mode = True
-            self.label.fixed_crop_rect_img = QtCore.QRect(r)
-            self.label.drag_rect_img = None
-            self._crop_rect_img = QtCore.QRect(r)
+            self._crop_state.lock_aspect(image_box(r))
             try:
                 self.label.fixed_crop_size = (r.width(), r.height())
             except Exception:
@@ -12955,54 +12568,15 @@ class CropperApp(QtWidgets.QMainWindow):
         if r.isNull():
             return 0
 
-        left, top, right, bottom = r.left(), r.top(), r.right(), r.bottom()
-
-        # 幅・高さが 1px 未満にならないようにしつつ、制限ON時は操作中の辺だけを画像端で止める
-        applied = 0
-        if side == "top":
-            old = top
-            new = min(old + delta_px, bottom - 1)
-            top = new
-            applied = new - old
-            old_edge, new_edge = old, new
-        elif side == "bottom":
-            old = bottom
-            new = max(old + delta_px, top + 1)
-            bottom = new
-            applied = new - old
-            old_edge, new_edge = old, new
-        elif side == "left":
-            old = left
-            new = min(old + delta_px, right - 1)
-            left = new
-            applied = new - old
-            old_edge, new_edge = old, new
-        elif side == "right":
-            old = right
-            new = max(old + delta_px, left + 1)
-            right = new
-            applied = new - old
-            old_edge, new_edge = old, new
-        else:
+        constrain = bool(getattr(self, "constrain_crop_to_image", False))
+        image = getattr(self, "image", None)
+        bounds = image.size if constrain and image is not None else None
+        result = image_box(r).nudge_edge(side, delta_px, bounds)
+        if result is None:
             return 0
-
-        if bool(getattr(self, "constrain_crop_to_image", False)) and getattr(self, "image", None) is not None:
-            img_w, img_h = self.image.size
-            if side == "top":
-                top = max(0, min(top, bottom - 1))
-            elif side == "bottom":
-                bottom = min(img_h - 1, max(bottom, top + 1))
-            elif side == "left":
-                left = max(0, min(left, right - 1))
-            elif side == "right":
-                right = min(img_w - 1, max(right, left + 1))
-            new_edge = {"top": top, "bottom": bottom, "left": left, "right": right}[side]
-            applied = new_edge - old_edge
-            applied_for_counter = applied
-        else:
-            applied_for_counter = applied
-
-        new_rect = QtCore.QRect(QtCore.QPoint(left, top), QtCore.QPoint(right, bottom))
+        box, old_edge, new_edge = result
+        applied_for_counter = new_edge - old_edge
+        new_rect = image_qrect(box)
 
         # ========= カウンタ抑制判定（画像外に出ている間は増減させない） =========
         img_w = img_h = None
@@ -13030,7 +12604,7 @@ class CropperApp(QtWidgets.QMainWindow):
             if v > vmax: return +1
             return 0
 
-        if img_w is not None and img_h is not None and not bool(getattr(self, "constrain_crop_to_image", False)):
+        if img_w is not None and img_h is not None and not constrain:
             if side in ("top", "bottom"):
                 vmin, vmax = 0, img_h - 1
             else:
@@ -13043,11 +12617,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 applied_for_counter = 0
 
         # 画像外OKのまま反映（パネルは動かさない）
-        self._crop_rect_img = QtCore.QRect(new_rect)
-        if fixed:
-            self.label.fixed_crop_rect_img = new_rect
-        else:
-            self.label.drag_rect_img = new_rect
+        self._crop_state.apply_nudge(box, fixed=fixed)
 
         # ラベル座標を内部保持（描画用）。外へは移動通知を飛ばさない＝パネル据え置き
         x1, y1 = self.label.image_to_label_coords(new_rect.left(),  new_rect.top())
@@ -13164,24 +12734,6 @@ class CropperApp(QtWidgets.QMainWindow):
         x, y = self._constrain_to_screen(x, y, dw, dh, margin)
         dlg.move(x, y)
 
-    def _suspend_nudge_overlay(self, hide: bool):
-        """True=一時的に隠す / False=再表示しつつ保存パネルの近くに寄せ直す"""
-        ov = getattr(self, "_nudge_overlay", None)
-        if not ov:
-            return
-        try:
-            if hide:
-                ov.hide()
-            else:
-                # 調整モード中＆アクションパネルが出ているなら寄せ直して再表示
-                if getattr(self.label, "adjust_mode", False):
-                    ap = getattr(self, "_action_panel", None)
-                    if ap and ap.isVisible():
-                        self._position_nudge_overlay(ov, gap=getattr(self, "nudge_gap_px", 8))
-                ov.show()
-        except Exception:
-            pass
-    
     def _current_fixed_label_rect(self):
         return self.label._fixed_rect_labelcoords()
     
@@ -13202,7 +12754,7 @@ class CropperApp(QtWidgets.QMainWindow):
             return
 
         self._crop_rect = rect_now
-        self._crop_rect_img = QtCore.QRect(self.label.fixed_crop_rect_img)
+        self._crop_state.confirm_selection(self._crop_state.snapshot.fixed)
 
         # パネル位置を再スナップ
         if self._action_panel:
@@ -13245,7 +12797,7 @@ class CropperApp(QtWidgets.QMainWindow):
             rect_now = self._current_fixed_label_rect()
             if rect_now:
                 self._crop_rect = rect_now
-                self._crop_rect_img = QtCore.QRect(self.label.fixed_crop_rect_img)
+                self._crop_state.confirm_selection(self._crop_state.snapshot.fixed)
                 if self._action_panel:
                     pos1 = self._compute_action_panel_pos(rect_now, is_fixed=True)
                     self._action_panel.move(pos1)
@@ -13264,25 +12816,37 @@ class CropperApp(QtWidgets.QMainWindow):
                 self._schedule_preview(self._crop_rect_img)
 
     def _ensure_jpeg_compatible(self, img, save_ext: str):
-        """
-        JPEG保存に備えて Pillow Image を安全化する。
-        - αを含む場合は白背景に合成してRGB化
-        - JPEGが受け付けないモードはRGBへ
-        """
+        return jpeg_compatible(img, save_ext)
+
+    def _set_editable_image(self, path):
+        source = _load_editable_image(path)
+        self._copy_source = source.copy_source
+        self._source_generation = source.generation
+        self.image = source.working_copy()
+        # Rotate/flip and background removal replace the working image. Keep
+        # its identity separate from the source bytes and from the batch recipe.
+        self._unmodified_image = ref(self.image) if self._copy_source else None
+
+    def _reopen_saved_image(self, path: str, state: dict) -> bool:
+        self._preserve_ui_on_next_load = state
+        suppressed = getattr(self, "_suppress_save_dialog_paths", None)
+        if suppressed is None:
+            suppressed = self._suppress_save_dialog_paths = set()
+        key = os.path.normcase(os.path.abspath(path))
+        was_suppressed = key in suppressed
+        suppressed.add(key)
         try:
-            save_ext = (save_ext or "").lower()
-            if save_ext in ("jpg", "jpeg"):
-                if "A" in img.getbands():
-                    # 透過は白で合成
-                    from PIL import Image
-                    bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
-                    img = Image.alpha_composite(bg, img.convert("RGBA")).convert("RGB")
-                elif img.mode not in ("RGB", "L", "CMYK"):
-                    img = img.convert("RGB")
-        except Exception:
-            # ここで落とすと保存全体が死ぬので黙ってフォールバック
-            pass
-        return img
+            if self.open_image_from_path(path):
+                return True
+            log_debug("[save] file written; expected image was not reopened:", path)
+        except Exception as error:
+            log_debug("[save] file written; reopen failed:", path, repr(error))
+        finally:
+            if self._preserve_ui_on_next_load is state:
+                self._preserve_ui_on_next_load = None
+            if not was_suppressed:
+                suppressed.discard(key)
+        return False
 
     def save_cropped(self, rect):
         if self.image is None:
@@ -13291,35 +12855,35 @@ class CropperApp(QtWidgets.QMainWindow):
         # 元画像サイズ
         img_w, img_h = self.image.width, self.image.height
 
-        # ---- 画像座標の切り出し矩形を決定（fixed優先 → _crop_rect_img → rect から変換）----
-        img_rect = getattr(self.label, "fixed_crop_rect_img", None)
+        # Resolve image-space selection first, with a label-coordinate fallback.
+        crop_state = getattr(self, "_crop_state", None)
+        if crop_state is not None:
+            img_rect = image_qrect(crop_state.snapshot.selection_for_save())
+        else:
+            img_rect = getattr(self.label, "fixed_crop_rect_img", None)
+            if img_rect is None:
+                img_rect = getattr(self, "_crop_rect_img", None)
         if img_rect is not None:
             x = int(img_rect.left());  y = int(img_rect.top())
             w = int(img_rect.width()); h = int(img_rect.height())
         else:
-            if getattr(self, "_crop_rect_img", None) is not None:
-                x = int(self._crop_rect_img.left());  y = int(self._crop_rect_img.top())
-                w = int(self._crop_rect_img.width()); h = int(self._crop_rect_img.height())
-            else:
-                if rect is None:
-                    print("[SAVE ERROR] 切り出し範囲が指定されていません")
-                    return False, "切り出し範囲が指定されていません"
-                x1, y1 = rect.left(), rect.top()
-                x2, y2 = rect.left() + rect.width(), rect.top() + rect.height()
-                gx1, gy1 = self.label.label_to_image_coords(x1, y1)
-                gx2, gy2 = self.label.label_to_image_coords(x2, y2)
-                x = min(gx1, gx2); y = min(gy1, gy2)
-                w = abs(gx2 - gx1); h = abs(gy2 - gy1)
+            if rect is None:
+                print("[SAVE ERROR] 切り出し範囲が指定されていません")
+                return False, "切り出し範囲が指定されていません"
+            x1, y1 = rect.left(), rect.top()
+            x2, y2 = rect.left() + rect.width(), rect.top() + rect.height()
+            gx1, gy1 = self.label.label_to_image_coords(x1, y1)
+            gx2, gy2 = self.label.label_to_image_coords(x2, y2)
+            x = min(gx1, gx2); y = min(gy1, gy2)
+            w = abs(gx2 - gx1); h = abs(gy2 - gy1)
 
         # ★ 保存前の矩形サイズ（画像外にはみ出していてもそのまま保持）
         overlay_w = max(0, int(w))
         overlay_h = max(0, int(h))
 
         # 画像境界にクランプ
-        left   = max(0, x)
-        top    = max(0, y)
-        right  = min(img_w, x + w)
-        bottom = min(img_h, y + h)
+        box = CropBox.from_size(x, y, w, h).clipped_to_image(img_w, img_h).as_tuple()
+        left, top, right, bottom = box
 
         if right - left <= 0 or bottom - top <= 0:
             print("[SAVE ERROR] 切り出し範囲が画像外です")
@@ -13328,97 +12892,28 @@ class CropperApp(QtWidgets.QMainWindow):
         # “画像全体を覆っているか” 判定（後でコピー保存に使う）
         is_full_cover = (left == 0 and top == 0 and right == img_w and bottom == img_h)
 
-        saved_path = None  # ★必ず定義しておく（dst_path未定義事故を防ぐ）
-
         try:
-            box = (left, top, right, bottom)
-            cropped = self.image.crop(box)
-
             # 保存先ルート（Path で保持）
-            if self.save_folder:
-                save_root = Path(self.save_folder)
-            else:
-                save_root = Path(self._get_image_source_dir(self.image_path))
+            overwrite = getattr(self, "overwrite_mode", False)
+            with self.image.crop(box) as cropped:
+                save_root = Path(self.save_folder or self._get_image_source_dir(self.image_path)).expanduser()
+                save_root.mkdir(parents=True, exist_ok=True)
+                original = getattr(self, "_unmodified_image", None)
+                written = write_single_crop(
+                    cropped, self.image, self.image_path, save_root,
+                    self._output_name_from_image_path(), getattr(self, "alpha_output_format", "png"),
+                    overwrite=overwrite, full_cover=is_full_cover,
+                    copy_source=getattr(self, "_copy_source", None),
+                    source_generation=getattr(self, "_source_generation", None),
+                    image_unchanged=original is not None and original() is self.image,
+                )
 
-            save_root = save_root.expanduser()
-            save_root.mkdir(parents=True, exist_ok=True)
+            dst_path = str(written.path)
+            prefix = "上書き保存" if overwrite else "保存"
+            representation = {"source_copy": "(コピーで無劣化)", "full_encoding": "(エンコード)", "encoding": ""}
+            print(f"{prefix}{representation[written.representation]}:", dst_path)
 
-            # 既存画像パスから「出力に使うファイル名だけ」を決定
-            output_name = self._output_name_from_image_path()
-            base, ext0 = os.path.splitext(output_name)
-            orig_ext = ext0.lower().lstrip(".")
-            save_ext = orig_ext if orig_ext in ("jpg","jpeg","png","bmp","gif","tif","tiff","webp") else "png"
-
-            # ===== 透過があるか？（Pモード transparency も拾う）=====
-            try:
-                has_alpha = ("A" in cropped.getbands()) or (cropped.mode == "P" and "transparency" in (cropped.info or {}))
-            except Exception:
-                has_alpha = False
-
-            # ★透過がある時だけ、ユーザー設定（png/webp）に強制
-            if has_alpha:
-                pref = str(getattr(self, "alpha_output_format", "png")).lower()
-                if pref not in ("png", "webp"):
-                    pref = "png"
-                save_ext = pref
-
-            # ===== メタデータ（EXIF/ICC）を拾う =====
-            src_info = {}
-            try:
-                if hasattr(self.image, "info"):
-                    src_info = self.image.info or {}
-            except Exception:
-                pass
-            exif = src_info.get("exif")
-            icc  = src_info.get("icc_profile")
-
-            # ===== 形式別の保存キーワード（save_ext確定後に作る）=====
-            save_kw = {}
-            if save_ext in ("jpg", "jpeg"):
-                save_kw.update(dict(quality=95, subsampling=0, optimize=True))
-            elif save_ext == "webp":
-                # αがあるときは劣化しやすいので、まずはlossless寄りを推奨
-                if has_alpha:
-                    save_kw.update(dict(lossless=True, quality=100, method=6))
-                else:
-                    save_kw.update(dict(quality=90, method=4))
-            elif save_ext == "png":
-                save_kw.update(dict(compress_level=6))
-
-            if exif:
-                save_kw["exif"] = exif
-            if icc:
-                save_kw["icc_profile"] = icc
-
-            # save対象（jpgのときだけ互換化）
-            def _img_for_save(img):
-                if save_ext in ("jpg", "jpeg"):
-                    return self._ensure_jpeg_compatible(img, save_ext)
-                return img
-
-            # ========== 上書き保存モード ==========
-            if getattr(self, "overwrite_mode", False):
-                import shutil
-
-                # 上書き時の出力ファイル名：
-                # 透過が発生して拡張子が変わる場合は base はそのままで拡張子だけ変える
-                dst_name = f"{base}.{save_ext}"
-                dst_path = str(save_root / dst_name)
-
-                # ---- “全体覆い”かつロッシー形式かつ拡張子も同じならコピーで無劣化 ----
-                if is_full_cover and save_ext in ("jpg", "jpeg", "webp") and save_ext == orig_ext:
-                    try:
-                        if os.path.normcase(os.path.abspath(self.image_path)) != os.path.normcase(os.path.abspath(dst_path)):
-                            shutil.copy2(self.image_path, dst_path)
-                        print("上書き保存(コピーで無劣化):", dst_path)
-                    except Exception as e:
-                        print("[SAVE WARNING] copy2失敗 -> エンコード保存にフォールバック:", e)
-                        _img_for_save(cropped).save(dst_path, **save_kw)
-                        print("上書き保存(エンコード):", dst_path)
-                else:
-                    _img_for_save(cropped).save(dst_path, **save_kw)
-                    print("上書き保存:", dst_path)
-
+            if overwrite:
                 # mtime を確実に動かす（低粒度FS対策）
                 try:
                     os.utime(dst_path, None)
@@ -13485,23 +12980,9 @@ class CropperApp(QtWidgets.QMainWindow):
                         except Exception as e:
                             log_debug("[save] fixed now read error:", e)
 
-                        self._preserve_ui_on_next_load = state
-
-                        try:
-                            s = getattr(self, "_suppress_save_dialog_paths", None)
-                            if s is None:
-                                s = set()
-                                self._suppress_save_dialog_paths = s
-                            s.add(os.path.normcase(os.path.abspath(dst_path)))
-                        except Exception:
-                            pass
-
-                        try:
-                            self.open_image_from_path(dst_path)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                        self._reopen_saved_image(dst_path, state)
+                except Exception as error:
+                    log_debug("[save] file written; reopen setup failed:", dst_path, repr(error))
 
                 # サムネキャッシュ無効化（パスが確定してから）
                 try:
@@ -13511,50 +12992,11 @@ class CropperApp(QtWidgets.QMainWindow):
                 except Exception as e:
                     print("[thumb] invalidate request failed:", e)
 
-                saved_path = dst_path
-
-                try:
-                    self._update_last_saved_size_from_path(saved_path)
-                except Exception:
-                    pass
-                return True, saved_path
-
-            # ========== 通常（連番保存） ==========
-            # 連番を探す
-            i = 1
-            candidate = None
-            while i < 1000:
-                name = f"{base}_cropped_{i:03d}.{save_ext}"
-                candidate = save_root / name
-                if not candidate.exists():
-                    break
-                i += 1
-            if i >= 1000:
-                raise RuntimeError("保存先に連番の空きがありません (001-999).")
-
-            candidate = str(candidate)
-
-            # “全体覆い”かつ ロッシー形式で拡張子も同じなら コピーで無劣化
-            if is_full_cover and save_ext in ("jpg", "jpeg", "webp") and save_ext == orig_ext:
-                try:
-                    import shutil
-                    shutil.copy2(self.image_path, candidate)
-                    print("保存(コピーで無劣化):", candidate)
-                except Exception as e:
-                    print("[SAVE WARNING] copy2失敗 -> エンコード保存にフォールバック:", e)
-                    _img_for_save(cropped).save(candidate, **save_kw)
-                    print("保存(エンコード):", candidate)
-            else:
-                _img_for_save(cropped).save(candidate, **save_kw)
-                print("保存:", candidate)
-
-            saved_path = candidate
-
             try:
-                self._update_last_saved_size_from_path(saved_path)
+                self._update_last_saved_size_from_path(dst_path)
             except Exception:
                 pass
-            return True, saved_path
+            return True, dst_path
 
         except Exception as e:
             print("[SAVE ERROR]", e)
@@ -13861,6 +13303,10 @@ class CropperApp(QtWidgets.QMainWindow):
                 from PIL import Image, ImageOps
 
                 # 画像を開く
+                source_generation = (
+                    SourceGeneration.for_physical_path(src)
+                    if overwrite and not is_zip_uri(src) else None
+                )
                 img = open_image_any(src)
 
                 # ★ 今の画像に至る変形履歴を、対象画像にも同じ順序で適用
@@ -13932,7 +13378,10 @@ class CropperApp(QtWidgets.QMainWindow):
                     save_kwargs["quality"] = 95
                     save_kwargs["subsampling"] = 0
 
-                cropped.save(str(dst_path), **save_kwargs)
+                save_encoded_image(
+                    cropped, dst_path, overwrite=overwrite,
+                    source_generation=source_generation, **save_kwargs,
+                )
                 processed += 1
                 _log("[BATCH] saved OK", str(dst_path))
 
@@ -14023,7 +13472,10 @@ class CropperApp(QtWidgets.QMainWindow):
         # zip:// の場合は zip 本体のフォルダを使う
         if is_zip_uri(src_path):
             zp, _inner = parse_zip_uri(src_path)
-            return Path(os.path.dirname(zp) or ".").expanduser()
+            source_dir = self._get_image_source_dir(src_path)
+            if zp.startswith("memzip:") and (not source_dir or not os.path.isabs(source_dir)):
+                raise FileNotFoundError("ネストアーカイブの元フォルダを特定できません。")
+            return Path(source_dir or ".").expanduser()
 
         # 通常ファイル
         return Path(os.path.dirname(src_path) or ".").expanduser()
@@ -14034,31 +13486,10 @@ class CropperApp(QtWidgets.QMainWindow):
         - 上書きモード ON  : 同名
         - 上書きモード OFF : name_cropped.png, name_cropped_002.png ... の連番
         """
-        name = vfs_display_name(src_path, is_dir=False)
-        base, ext = os.path.splitext(name)
-        ext = ext.lower()
-
-        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"):
-            ext = ".png"
-
-        overwrite = getattr(self, "overwrite_mode", False)
-
-        if overwrite:
-            return save_root / f"{base}{ext}"
-
-        # 連番: xxx_cropped.png, xxx_cropped_002.png ...
-        idx = 1
-        while True:
-            if idx == 1:
-                cand = save_root / f"{base}_cropped{ext}"
-            else:
-                cand = save_root / f"{base}_cropped_{idx:03d}{ext}"
-            if not cand.exists():
-                return cand
-            idx += 1
-            if idx > 9999:
-                # さすがに異常なので最後の名前を返して諦める
-                return cand
+        return batch_output_path(
+            save_root, vfs_display_name(src_path, is_dir=False),
+            overwrite=getattr(self, "overwrite_mode", False),
+        )
 
     def on_crop_rect_moved(self, rect):
         self._crop_rect = rect
@@ -14070,7 +13501,7 @@ class CropperApp(QtWidgets.QMainWindow):
             gx1, gy1 = self.label.label_to_image_coords(x1, y1)
             gx2, gy2 = self.label.label_to_image_coords(x2, y2)
             img_rect = QtCore.QRect(min(gx1, gx2), min(gy1, gy2), abs(gx2 - gx1), abs(gy2 - gy1))
-        self._crop_rect_img = QtCore.QRect(img_rect)
+        self._crop_state.confirm_selection(image_box(img_rect))
         if bool(getattr(self, "constrain_crop_to_image", False)):
             try:
                 self._apply_current_crop_constrain(notify=False)
@@ -14116,10 +13547,8 @@ class CropperApp(QtWidgets.QMainWindow):
             QMessageBox.information(self, "固定化", "矩形のサイズが0です。")
             return
 
-        self.label.fixed_crop_mode = True
+        self._crop_state.pin(image_box(img_rect))
         self.label.fixed_crop_size = (w, h)
-        self.label.fixed_crop_rect_img = QtCore.QRect(img_rect)        # 画像座標で保持
-        self.label.fixed_crop_rect_img_base = QtCore.QRect(img_rect)   # ★基準矩形もここで初期化
 
         # --- 固定化サイズをカスタムサイズに同期し、トグルONにする ---
         self.custom_size = (w, h)
@@ -14144,8 +13573,6 @@ class CropperApp(QtWidgets.QMainWindow):
         label_rect = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
 
         self._crop_rect = label_rect
-        self._crop_rect_img = QtCore.QRect(img_rect)  # 今後も画像座標で使う
-
         # プレビュー＆サイズ表示を画像座標で更新
         self.update_crop_size_label(self._crop_rect_img, img_space=True)
         QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
@@ -14178,12 +13605,7 @@ class CropperApp(QtWidgets.QMainWindow):
         lbl = self.label
         if getattr(lbl, "fixed_crop_mode", False):
             # 矩形を通常ドラッグ側へ引き継ぎ
-            if getattr(lbl, "fixed_crop_rect_img", None):
-                lbl.drag_rect_img = QtCore.QRect(lbl.fixed_crop_rect_img)
-                self._crop_rect_img = QtCore.QRect(lbl.drag_rect_img)
-            # 固定モード解除
-            lbl.fixed_crop_mode = False
-            lbl.fixed_crop_rect_img = None
+            self._crop_state.release_fixed(keep_selection=bool(lbl.fixed_crop_rect_img))
 
             # パネルを作り直し（通常モードとして）
             try:
@@ -14248,7 +13670,7 @@ class CropperApp(QtWidgets.QMainWindow):
             self._action_panel = None
 
         self._crop_rect = None
-        self._crop_rect_img = None
+        self._crop_state.confirm_selection(None)
         try:
             self.update_crop_size_label(None)
         except Exception:
@@ -14577,12 +13999,7 @@ class CropperApp(QtWidgets.QMainWindow):
         try:
             self.label.clear_fixed_crop()
         except Exception:
-            # 直接フィールドを掃除（保険）
-            try:
-                self.label.fixed_crop_mode = False
-                self.label.fixed_crop_rect_img = None
-            except Exception:
-                pass
+            self._crop_state.leave_fixed_mode()
 
         # --- 6) プリセットやカスタムのUIをリセット ---
         if hasattr(self, "crop_actions"):
@@ -14600,7 +14017,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
         # --- 7) 内部保持・表示のリセット ---
         self._crop_rect = None
-        self._crop_rect_img = None
+        self._crop_state.confirm_selection(None)
         try:
             self.update_crop_size_label(None)   # "0 x 0" に戻す
         except Exception:
@@ -14663,7 +14080,7 @@ class CropperApp(QtWidgets.QMainWindow):
             if rect:
                 # 追加: 画像座標の矩形も保持して即更新
                 if self.label.fixed_crop_rect_img is not None:
-                    self._crop_rect_img = QtCore.QRect(self.label.fixed_crop_rect_img)
+                    self._crop_state.confirm_selection(self._crop_state.snapshot.fixed)
                     self.update_crop_size_label(self._crop_rect_img, img_space=True)
                     self._schedule_preview(self._crop_rect_img)
 
@@ -14864,7 +14281,7 @@ class CropperApp(QtWidgets.QMainWindow):
             if cur is None or cur.isNull():
                 return
 
-            self.label.fixed_crop_rect_img_base = QtCore.QRect(cur)
+            self._crop_state.remember_fixed()
             log_debug(
                 "[constrain] sync fixed base <- current =",
                 tuple(self.label.fixed_crop_rect_img_base.getRect())
@@ -14977,32 +14394,26 @@ class CropperApp(QtWidgets.QMainWindow):
             if new_rect is not None:
                 if QtCore.QRect(self.label.fixed_crop_rect_img) != QtCore.QRect(new_rect):
                     changed = True
-                self.label.fixed_crop_rect_img = QtCore.QRect(new_rect)
+                self._crop_state.edit_box(
+                    image_box(new_rect), fixed=True, confirm=True, remember=not new_rect.isNull(),
+                )
                 try:
                     self.label.fixed_crop_size = (int(new_rect.width()), int(new_rect.height()))
                 except Exception:
                     pass
-                self._crop_rect_img = QtCore.QRect(new_rect)
                 self._crop_rect = self.label._fixed_rect_labelcoords()
         elif getattr(self.label, "drag_rect_img", None) is not None:
             new_rect, clipped = self.label._adjust_existing_rect_into_image(self.label.drag_rect_img)
             if new_rect is not None:
                 if QtCore.QRect(self.label.drag_rect_img) != QtCore.QRect(new_rect):
                     changed = True
-                self.label.drag_rect_img = QtCore.QRect(new_rect)
-                self._crop_rect_img = QtCore.QRect(new_rect)
+                self._crop_state.edit_box(image_box(new_rect), confirm=True)
                 self._crop_rect = self.label._drag_rect_labelcoords()
         else:
             return False
 
         if self._crop_rect_img is None or self._crop_rect_img.isNull():
             self._crop_rect = None
-
-        # ★追加：固定矩形を補正した場合、ナビ用baseも必ず現在矩形へ同期
-        try:
-            self._sync_fixed_rect_base_to_current()
-        except Exception as e:
-            log_debug("[constrain] apply sync base error:", repr(e))
 
         if notify and clipped:
             self.show_crop_clip_notice()
@@ -15363,11 +14774,14 @@ class CropperApp(QtWidgets.QMainWindow):
         was_fixed = bool(getattr(self.label, "fixed_crop_mode", False))
 
         # 1) 矩形消去（固定/自由の両方）
-        try: self.label.clear_rubberBand()
+        self._crop_state.cancel()
+        try:
+            self.label._reset_drag_display()
+            if not was_fixed:
+                self._hide_action_panel()
         except Exception: pass
-        try: self.label.clear_fixed_crop()
+        try: self.label._reset_fixed_display()
         except Exception: pass
-        self._crop_rect_img = None
         self._crop_rect     = None
 
         # 2) 調整モードは確実にOFF
@@ -15494,16 +14908,17 @@ class CropperApp(QtWidgets.QMainWindow):
                 # --- memzip（zip内zip）なら、外側の物理zipまで辿る ---
                 if isinstance(zip_path, str) and zip_path.startswith("memzip:"):
                     outer = zip_path
+                    seen = set()
                     # memzip → その outer → さらに memzip なら再帰的に辿る
                     while isinstance(outer, str) and outer.startswith("memzip:"):
+                        if outer in seen:
+                            return ""
+                        seen.add(outer)
                         meta = _MEM_ZIP_META.get(outer)
-                        if not meta:
-                            break
+                        if not isinstance(meta, dict):
+                            return ""
                         outer = meta.get("outer") or ""
-                    if outer:
-                        return os.path.dirname(outer)
-                    # うまく辿れなかったら空文字（最終的には _effective_save_folder 側でフォールバック）
-                    return ""
+                    return os.path.dirname(outer) if isinstance(outer, str) else ""
 
                 # 通常の zip://C:/.../foo.zip!/...
                 return os.path.dirname(zip_path)
@@ -16328,5 +15743,6 @@ if __name__ == "__main__":
     """)
 
     win = CropperApp()
+    app.aboutToQuit.connect(win._release_background_manager)
     win.show()
     sys.exit(app.exec())

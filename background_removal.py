@@ -607,6 +607,10 @@ class BackgroundRemovalManager:
     def remove(self, image: Image.Image) -> Image.Image:
         return self.remove_background(image)
 
+    def close(self) -> None:
+        """Release the current backend. A later operation may load it again."""
+        self._dispose_backend(reason="close")
+
     def _dispose_backend(self, reason: str = "") -> None:
         if self._backend is None:
             _dbg(f"[BG] dispose skipped (backend None): key={self._model_key} reason={reason}")
