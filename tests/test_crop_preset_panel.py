@@ -92,6 +92,50 @@ class CropPresetPanelTests(unittest.TestCase):
             window.unfix_fixed_mode()
             self.assertFalse(window._crop_state.snapshot.fixed_mode)
 
+    def test_owned_nudge_window_outside_click_closes_without_editing(self):
+        with shown_window(image_size=(1400, 1300)) as (window, _):
+            window._apply_fixed_size((1024, 1024))
+            window.set_adjust_mode(True)
+            window.open_nudge_overlay()
+            panel = window.crop_preset_panel
+            nudge = window._nudge_overlay
+            row = nudge.findChild(QtWidgets.QWidget, 'row_right')
+            button = next(b for b in row.findChildren(QtWidgets.QToolButton) if b.text() == '△')
+            self.assertIsNot(button.window(), window)
+            window.btn_crop_presets.click()
+            before = window._crop_state.snapshot
+            QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+            self.assertFalse(panel.isVisible())
+            self.assertEqual(window._crop_state.snapshot, before)
+            QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+            self.assertNotEqual(window._crop_state.snapshot, before)
+
+    def test_overlay_dismissal_does_not_click_thumbnail_or_save_and_blocks_shortcuts(self):
+        with shown_window(another_image=True) as (window, root):
+            window._apply_fixed_size((1024, 1024))
+            window.overwrite_mode = False
+            panel = window.crop_preset_panel
+            save = window._action_panel.btn_save
+            previous = window._crop_state.snapshot
+            path_before = window.image_path
+            row = window.listview.model().index(1, 0)
+            thumbnail_pos = window.listview.visualRect(row).center()
+
+            window.btn_crop_presets.click()
+            for key in (QtCore.Qt.Key.Key_S, QtCore.Qt.Key.Key_F, QtCore.Qt.Key.Key_A, QtCore.Qt.Key.Key_D):
+                QtTest.QTest.keyClick(panel.close_button, key)
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(window._crop_state.snapshot, previous)
+            QtTest.QTest.mouseClick(save, QtCore.Qt.MouseButton.LeftButton)
+            self.assertFalse(panel.isVisible())
+            self.assertEqual(tuple(root.glob('*_cropped_*.png')), ())
+
+            window.btn_crop_presets.click()
+            QtTest.QTest.mouseClick(window.listview.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=thumbnail_pos)
+            self.assertFalse(panel.isVisible())
+            self.assertEqual(window.image_path, path_before)
+            self.assertEqual(window._crop_state.snapshot, previous)
+
     def test_management_works_without_an_image_and_persists_reorder_delete_and_reset(self):
         with shown_window(with_image=False) as (window, _):
             panel = window.crop_preset_panel

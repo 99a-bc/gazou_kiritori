@@ -143,7 +143,8 @@ class CropPresetPanel(QtWidgets.QFrame):
         self.apply_size = apply_size
         self._has_image = False
         self._return_focus = None
-        self._swallowed_button = QtCore.Qt.MouseButton.NoButton
+        self._dismissed_button = QtCore.Qt.MouseButton.NoButton
+        self._discard_release = False
         self.setObjectName('cropPresetPanel')
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
         self.setStyleSheet('''
@@ -228,13 +229,32 @@ class CropPresetPanel(QtWidgets.QFrame):
         types = QtCore.QEvent.Type
         if target is self.parentWidget() and kind == types.Resize:
             self.setGeometry(self.parentWidget().rect())
-        if kind == types.MouseButtonRelease and self._swallowed_button == event.button():
-            self._swallowed_button = QtCore.Qt.MouseButton.NoButton
+        if kind not in (types.MouseButtonPress, types.MouseButtonDblClick, types.MouseButtonRelease,
+                        types.ContextMenu, types.ShortcutOverride, types.KeyPress):
+            return False
+        if not self.isVisible() and self._dismissed_button == QtCore.Qt.MouseButton.NoButton:
+            return False
+        if not self._owns_widget(target):
+            return False
+
+        # The same click can also deliver an upstroke, double-click or native context menu.
+        if kind == types.MouseButtonPress:
+            self._dismissed_button = QtCore.Qt.MouseButton.NoButton
+            self._discard_release = False
+        elif kind == types.MouseButtonDblClick and self._dismissed_button == event.button():
+            self._discard_release = True
             return True
-        if not self.isVisible() or not isinstance(target, QtWidgets.QWidget):
+        elif (kind == types.MouseButtonRelease and self._discard_release
+              and self._dismissed_button == event.button()):
+            self._discard_release = False
+            return True
+        elif (kind == types.ContextMenu and self._dismissed_button == QtCore.Qt.MouseButton.RightButton
+              and event.reason() == QtGui.QContextMenuEvent.Reason.Mouse):
+            return True
+
+        if not self.isVisible() or QtWidgets.QApplication.activeModalWidget() is not None:
             return False
-        if target.window() is not self.window() or QtWidgets.QApplication.activeModalWidget() is not None:
-            return False
+        inside = target is self or self.isAncestorOf(target)
         if kind == types.ShortcutOverride:
             event.accept()
             return True
@@ -242,13 +262,20 @@ class CropPresetPanel(QtWidgets.QFrame):
             if event.key() == QtCore.Qt.Key.Key_Escape:
                 self.close_panel()
                 return True
-            return target is not self and not self.isAncestorOf(target)
-        if kind in (types.MouseButtonPress, types.MouseButtonDblClick):
-            point = self.mapFromGlobal(event.globalPosition().toPoint())
-            if not self.rect().contains(point):
-                self._swallowed_button = event.button()
-                self.close_panel()
+            return not inside
+        if kind in (types.MouseButtonPress, types.MouseButtonDblClick) and not inside:
+            self._dismissed_button = event.button()
+            self._discard_release = True
+            self.close_panel()
+            return True
+        return False
+
+    def _owns_widget(self, target) -> bool:
+        owner = self.window()
+        while isinstance(target, QtWidgets.QWidget):
+            if target is owner:
                 return True
+            target = target.parentWidget()
         return False
 
     def _refresh(self, selected: int = -1) -> None:
