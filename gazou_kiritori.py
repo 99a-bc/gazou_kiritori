@@ -12096,6 +12096,10 @@ class CropperApp(QtWidgets.QMainWindow):
         self.update_crop_size_label(None)
 
     def _track_translated_crop(self, label_rect: QtCore.QRect, is_fixed: bool, *, dragging=False):
+        self._sync_crop_projection(label_rect, is_fixed, dragging=dragging)
+        QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
+
+    def _sync_crop_projection(self, label_rect: QtCore.QRect, is_fixed: bool, *, dragging=False):
         self._crop_rect = QtCore.QRect(label_rect)
         panel = self._action_panel
         if panel and panel.isVisible() and (dragging or not self._action_panel_detached):
@@ -12116,7 +12120,6 @@ class CropperApp(QtWidgets.QMainWindow):
             self.update_crop_size_label(self._crop_rect_img, img_space=True)
         except Exception:
             pass
-        QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
 
     def _on_label_adjustment_finished(self, label_rect: QtCore.QRect, is_fixed: bool) -> None:
         self.update_crop_size_label(self._crop_rect_img, img_space=True)
@@ -12177,7 +12180,8 @@ class CropperApp(QtWidgets.QMainWindow):
         if result is None:
             return False
         self._crop_state.edit_box(result, confirm=True)
-        self._track_translated_crop(self.label._drag_rect_labelcoords(), False)
+        self._sync_crop_projection(self.label._drag_rect_labelcoords(), False)
+        self._schedule_preview(self._crop_rect_img)
         self.label.update()
         return True
 

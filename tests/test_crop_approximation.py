@@ -113,6 +113,37 @@ class ApproximationInteractionTests(unittest.TestCase):
             window._action_panel.btn_approximate.click()
             self.assertEqual(window._crop_state.snapshot, automatic)
 
+    def test_pending_preview_uses_latest_approximation_for_manual_and_auto(self):
+        with shown_window(image_size=(1500, 1350)) as (window, _):
+            for constrain in (False, True):
+                window.chk_constrain_crop_quick.setChecked(constrain)
+                for automatic in (False, True):
+                    with self.subTest(constrain=constrain, automatic=automatic):
+                        window.chk_approximate_crop.setChecked(automatic)
+                        with patch.object(window, 'safe_update_preview', wraps=window.safe_update_preview) as preview:
+                            for origin in (100, 180):
+                                release = self.drag(window, (origin, 120), (origin + 1095, 1065), release=False)
+                                raw = window._crop_state.snapshot.draft
+                                self.assertIsNotNone(window._pending_preview_rect)
+                                QtTest.QTest.mouseRelease(window.label, QtCore.Qt.MouseButton.LeftButton, pos=release)
+                                if not automatic:
+                                    window._action_panel.btn_approximate.click()
+                                selected = window._crop_state.snapshot.selection_for_save()
+                                self.assertNotEqual(selected, raw)
+                            # Deliver the queued callbacks, then drain the existing preview timer.
+                            get_qapplication().processEvents()
+                            window._preview_timer.timeout.emit()
+                            preview.assert_called()
+                            self.assertEqual(application.image_box(preview.call_args.args[0]), selected)
+                        self.assertEqual(window._crop_state.snapshot.draft, selected)
+                        self.assertEqual(window.crop_size_label.text(), '1024 x 1024')
+                        window.overwrite_mode = False
+                        ok, output = window.save_cropped(None)
+                        self.assertTrue(ok, output)
+                        with Image.open(output) as saved, window.image.crop(selected.as_tuple()) as expected:
+                            self.assertEqual(saved.size, (1024, 1024))
+                            self.assertEqual(saved.tobytes(), expected.tobytes())
+
     def test_snap_blocks_both_operations_and_off_restores_only_the_preference(self):
         with shown_window() as (window, _):
             raw = CropBox.from_size(80, 85, 460, 350)
