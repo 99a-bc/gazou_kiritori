@@ -1,0 +1,273 @@
+import unittest
+from unittest.mock import patch
+
+import gazou_kiritori as application
+from PIL import Image
+from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
+
+from app_settings import AUTO_APPROXIMATE_CROP_KEY
+from crop_approximation import approximate_crop
+from crop_geometry import CropBox
+from crop_presets import DEFAULT_CROP_PRESETS
+from tests.helpers import create_test_image, get_qapplication
+from tests.test_crop_preset_panel import shown_window
+
+
+class ApproximationGeometryTests(unittest.TestCase):
+    def test_standard_choices_and_oversized_candidate_exclusion(self):
+        source = CropBox.from_size(100, 100, 1100, 950)
+        self.assertEqual(approximate_crop(source, (1500, 1200), False, DEFAULT_CROP_PRESETS),
+                         CropBox.from_size(138, 63, 1024, 1024))
+        self.assertEqual(approximate_crop(source, (1400, 1200), True, DEFAULT_CROP_PRESETS),
+                         approximate_crop(source, (1400, 1200), True, DEFAULT_CROP_PRESETS[:2]))
+        second = CropBox.from_size(25, 25, 1216, 832)
+        self.assertEqual(approximate_crop(second, (1400, 1200), True, DEFAULT_CROP_PRESETS), second)
+        self.assertIsNone(approximate_crop(source, (800, 600), True, DEFAULT_CROP_PRESETS))
+
+    def test_position_compensation_can_reverse_iou_ranking(self):
+        source = CropBox.from_size(-4, -2, 5, 3)
+        candidates = ((3, 3), (4, 2))
+        self.assertEqual(approximate_crop(source, (12, 12), False, candidates),
+                         CropBox.from_size(-3, -2, 3, 3))
+        self.assertEqual(approximate_crop(source, (12, 12), True, candidates),
+                         CropBox.from_size(0, 0, 4, 2))
+
+    def test_small_thin_and_large_selections_have_no_minimum_iou(self):
+        for size in ((1, 1), (1, 29000), (29000, 14000)):
+            with self.subTest(size=size):
+                source = CropBox.from_size(-4, 12, *size)
+                self.assertIsNotNone(approximate_crop(source, (32, 32), False, DEFAULT_CROP_PRESETS))
+        self.assertIsNone(approximate_crop(CropBox.from_size(6, 6, 0, 3), (12, 12), False, ((2, 2),)))
+
+    def test_iou_ties_use_distance_then_order(self):
+        source = CropBox.from_size(0, 0, 2, 2)
+        self.assertEqual(approximate_crop(source, (12, 12), True, ((2, 6), (3, 4))),
+                         CropBox.from_size(0, 0, 3, 4))
+        for sizes in (((2, 4), (4, 2)), ((4, 2), (2, 4))):
+            self.assertEqual(approximate_crop(source, (12, 12), True, sizes),
+                             CropBox.from_size(0, 0, *sizes[0]))
+
+    def test_half_pixel_centers_round_left_and_up_on_negative_coordinates(self):
+        source = CropBox.from_size(-4, -3, 5, 6)
+        self.assertEqual(approximate_crop(source, (12, 12), False, ((4, 5),)),
+                         CropBox.from_size(-4, -3, 4, 5))
+        rotated = source.transformed('rot_right_90', (13, 12))
+        self.assertEqual(approximate_crop(rotated, (12, 13), False, ((5, 4),)),
+                         CropBox.from_size(9, -4, 5, 4))
+
+
+class ApproximationInteractionTests(unittest.TestCase):
+    @staticmethod
+    def select(window, box):
+        window._crop_state.edit_box(box)
+        window.label.selectionMade.emit(window.label._drag_rect_labelcoords(), QtCore.QPoint())
+
+    @staticmethod
+    def drag(window, start, end, *, release=True):
+        label = window.label
+        left = QtCore.Qt.MouseButton.LeftButton
+        first = QtCore.QPoint(*label.image_to_label_coords(*start))
+        last = QtCore.QPoint(*label.image_to_label_coords(*end))
+        QtTest.QTest.mousePress(label, left, pos=first)
+        move = QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseMove, QtCore.QPointF(last), QtCore.QPointF(label.mapToGlobal(last)),
+            QtCore.Qt.MouseButton.NoButton, left, QtCore.Qt.KeyboardModifier.NoModifier,
+        )
+        QtCore.QCoreApplication.sendEvent(label, move)
+        if release:
+            QtTest.QTest.mouseRelease(label, left, pos=last)
+        return last
+
+    def test_manual_button_d_and_auto_release_use_the_same_free_crop(self):
+        with shown_window(image_size=(1600, 1450)) as (window, _):
+            window.chk_approximate_crop.setChecked(True)
+            original_presets = window.crop_presets.sizes
+            start, end = (180, 200), (1290, 1150)
+            with patch.object(application, 'approximate_crop', wraps=approximate_crop) as compute:
+                release = self.drag(window, start, end, release=False)
+                raw = window._crop_state.snapshot.draft
+                self.assertIsNotNone(raw)
+                compute.assert_not_called()
+                self.assertEqual(window._crop_state.snapshot.confirmed, raw)
+                QtTest.QTest.mouseRelease(window.label, QtCore.Qt.MouseButton.LeftButton, pos=release)
+                compute.assert_called_once()
+            automatic = window._crop_state.snapshot
+            self.assertNotEqual(raw, automatic.confirmed)
+            self.assertEqual(automatic.draft, automatic.confirmed)
+            self.assertFalse(automatic.fixed_mode)
+            self.assertIsNone(automatic.fixed)
+            self.assertIsNone(automatic.carry)
+            self.assertEqual(window.crop_presets.sizes, original_presets)
+
+            self.select(window, raw)
+            window._action_panel.btn_approximate.click()
+            self.assertEqual(window._crop_state.snapshot, automatic)
+            self.select(window, raw)
+            self.assertTrue(window._action_panel.sc_approximate.isEnabled())
+            self.assertFalse(window._action_panel.sc_approximate.autoRepeat())
+            QtTest.QTest.keyClick(window.label, QtCore.Qt.Key.Key_D)
+            self.assertEqual(window._crop_state.snapshot, automatic)
+            self.assertTrue(window.chk_approximate_crop.isChecked())
+            window.zoom_in()
+            self.select(window, raw)
+            window._action_panel.btn_approximate.click()
+            self.assertEqual(window._crop_state.snapshot, automatic)
+
+    def test_snap_blocks_both_operations_and_off_restores_only_the_preference(self):
+        with shown_window() as (window, _):
+            raw = CropBox.from_size(80, 85, 460, 350)
+            self.select(window, raw)
+            window.chk_approximate_crop.setChecked(True)
+            self.assertEqual(window._crop_state.snapshot.confirmed, raw)
+            self.assertTrue(window.settings.value(AUTO_APPROXIMATE_CROP_KEY, type=bool))
+            for action in (window.act_multiple_32, window.act_multiple_64):
+                action.setChecked(True)
+                self.assertFalse(window.chk_approximate_crop.isEnabled())
+                self.assertTrue(window.chk_approximate_crop.isChecked())
+                self.assertFalse(window._action_panel.btn_approximate.isEnabled())
+                self.assertFalse(window._action_panel.sc_approximate.isEnabled())
+                with patch.object(application, 'approximate_crop', wraps=approximate_crop) as compute:
+                    before = window._crop_state.snapshot
+                    QtTest.QTest.keyClick(window.label, QtCore.Qt.Key.Key_D)
+                    window._action_panel.btn_approximate.click()
+                    self.assertEqual(window._crop_state.snapshot, before)
+                    self.drag(window, (100, 100), (800, 600))
+                    compute.assert_not_called()
+                snapped = window._crop_state.snapshot
+                action.setChecked(False)
+                self.assertTrue(window.chk_approximate_crop.isEnabled())
+                self.assertTrue(window.chk_approximate_crop.isChecked())
+                self.assertTrue(window._action_panel.btn_approximate.isEnabled())
+                self.assertEqual(window._crop_state.snapshot, snapped)
+
+    def test_manual_uses_the_visible_rectangle_after_leaving_snap_mode(self):
+        with shown_window() as (window, _):
+            raw = CropBox.from_size(70, 70, 493, 387)
+            self.select(window, raw)
+            window.act_multiple_64.setChecked(True)
+            window.act_multiple_64.setChecked(False)
+            visible = window._crop_state.snapshot.draft
+            self.assertNotEqual(visible, raw)
+            with patch.object(application, 'approximate_crop', wraps=approximate_crop) as compute:
+                window._action_panel.btn_approximate.click()
+                self.assertEqual(compute.call_args.args[0], visible)
+            self.assertEqual(window._crop_state.snapshot.confirmed, window._crop_state.snapshot.draft)
+
+    def test_no_candidate_no_registry_and_live_registry_changes(self):
+        with shown_window(image_size=(800, 600)) as (window, _):
+            window.chk_constrain_crop_quick.setChecked(True)
+            raw = CropBox.from_size(60, 60, 320, 240)
+            self.select(window, raw)
+            window._action_panel.btn_approximate.click()
+            self.assertEqual(window._crop_state.snapshot.confirmed, raw)
+
+            presets = window.crop_presets
+            presets.add((330, 250))
+            window._action_panel.btn_approximate.click()
+            self.assertEqual(window._crop_state.snapshot.confirmed, CropBox.from_size(55, 55, 330, 250))
+            presets.edit(len(presets.sizes) - 1, (300, 200))
+            window._action_panel.btn_approximate.click()
+            edited = window._crop_state.snapshot
+            self.assertEqual(edited.confirmed, CropBox.from_size(70, 80, 300, 200))
+            presets.delete(len(presets.sizes) - 1)
+            window._action_panel.btn_approximate.click()
+            self.assertEqual(window._crop_state.snapshot, edited)
+
+            window.chk_approximate_crop.setChecked(True)
+            while presets.sizes:
+                presets.delete(0)
+            window.crop_preset_panel.changed.emit()
+            self.assertFalse(window.chk_approximate_crop.isEnabled())
+            self.assertFalse(window._action_panel.btn_approximate.isEnabled())
+            presets.reset()
+            window.crop_preset_panel.changed.emit()
+            self.assertTrue(window.chk_approximate_crop.isEnabled())
+            self.assertTrue(window.chk_approximate_crop.isChecked())
+            self.assertEqual(window._crop_state.snapshot, edited)
+
+    def test_invalid_fixed_editor_and_overlay_contexts_reject_manual_approximation(self):
+        with shown_window(with_image=False) as (window, root):
+            self.assertFalse(window._apply_crop_approximation())
+            photo = create_test_image(root / 'photo.png', size=(1400, 1300))
+            self.assertTrue(window.open_image_from_path(str(photo)))
+            self.assertFalse(window._apply_crop_approximation())
+            raw = CropBox.from_size(80, 85, 460, 350)
+            self.select(window, raw)
+
+            window._on_crop_size_edit_started()
+            self.assertFalse(window._action_panel.btn_approximate.isEnabled())
+            self.assertFalse(window._apply_crop_approximation())
+            window._on_crop_size_edit_finished()
+
+            edit = QtWidgets.QLineEdit(window)
+            edit.show()
+            edit.setFocus()
+            get_qapplication().processEvents()
+            QtTest.QTest.keyClick(edit, QtCore.Qt.Key.Key_D)
+            self.assertEqual(edit.text(), 'd')
+            self.assertEqual(window._crop_state.snapshot.confirmed, raw)
+            edit.hide()
+
+            window.btn_crop_presets.click()
+            QtTest.QTest.keyClick(window.crop_preset_panel.close_button, QtCore.Qt.Key.Key_D)
+            self.assertFalse(window._apply_crop_approximation())
+            self.assertEqual(window._crop_state.snapshot.confirmed, raw)
+            window.crop_preset_panel.close_panel()
+            window.pin_current_rect()
+            self.assertFalse(window._action_panel.btn_approximate.isEnabled())
+            self.assertFalse(window._apply_crop_approximation())
+
+    def test_save_f_and_other_edits_do_not_trigger_automatic_approximation(self):
+        with shown_window(image_size=(1600, 1450), another_image=True) as (window, root):
+            second = root / 'second.png'
+            window.chk_approximate_crop.setChecked(True)
+            self.drag(window, (150, 180), (1275, 1110))
+            approx = window._crop_state.snapshot.confirmed
+            with patch.object(application, 'approximate_crop', wraps=approximate_crop) as compute:
+                window.nudge_edge('right', 3)
+                self.assertEqual(window._crop_state.snapshot.confirmed.right, approx.right + 3)
+                get_qapplication().processEvents()
+                window.label._finalize_adjust_interaction(QtCore.QPoint())
+                QtTest.QTest.keyClick(window.label, QtCore.Qt.Key.Key_Right)
+                window.zoom_in()
+                window.on_rotate_right_90()
+                selection = window._crop_state.snapshot.confirmed
+                with window.image.crop(selection.clipped_to_image(*window.image.size).as_tuple()) as expected:
+                    success, output = window.save_cropped(None)
+                    self.assertTrue(success, output)
+                    with Image.open(output) as result:
+                        self.assertEqual(result.size, expected.size)
+                        self.assertEqual(result.tobytes(), expected.tobytes())
+                window.pin_current_rect()
+                self.assertTrue(window._crop_state.snapshot.fixed_mode)
+                window._prepare_preserve_for_nav()
+                self.assertTrue(window.open_image_from_path(str(second), focus_in_browser=True))
+                self.assertTrue(window._crop_state.snapshot.fixed_mode)
+                compute.assert_not_called()
+
+    def test_invalid_drag_and_right_gesture_leave_automatic_mode_idle(self):
+        with shown_window() as (window, _):
+            window.chk_approximate_crop.setChecked(True)
+            with patch.object(application, 'approximate_crop', wraps=approximate_crop) as compute:
+                self.drag(window, (300, 300), (302, 302))
+                QtTest.QTest.mouseClick(window.label, QtCore.Qt.MouseButton.RightButton)
+                compute.assert_not_called()
+
+    def test_file_drop_loads_the_fixture_without_applying_automatic_approximation(self):
+        with shown_window(another_image=True) as (window, root):
+            window.chk_approximate_crop.setChecked(True)
+            mime = QtCore.QMimeData()
+            mime.setUrls([QtCore.QUrl.fromLocalFile(str(root / 'second.png'))])
+            position = window.rect().center()
+            action = QtCore.Qt.DropAction.CopyAction
+            button = QtCore.Qt.MouseButton.LeftButton
+            modifiers = QtCore.Qt.KeyboardModifier.NoModifier
+            enter = QtGui.QDragEnterEvent(position, action, mime, button, modifiers)
+            drop = QtGui.QDropEvent(QtCore.QPointF(position), action, mime, button, modifiers)
+            with patch.object(application, 'approximate_crop', wraps=approximate_crop) as compute:
+                QtCore.QCoreApplication.sendEvent(window, enter)
+                QtCore.QCoreApplication.sendEvent(window, drop)
+                compute.assert_not_called()
+            self.assertTrue(enter.isAccepted())
+            self.assertTrue(drop.isAccepted())
+            self.assertEqual(application.vfs_display_name(window.image_path, is_dir=False), 'second.png')

@@ -12,14 +12,16 @@ from tests.helpers import create_test_image, get_qapplication, temporary_directo
 
 
 @contextmanager
-def shown_window(*, with_image=True):
+def shown_window(*, with_image=True, image_size=(1200, 800), another_image=False):
     app = get_qapplication()
     with temporary_directory() as root:
         with patch.object(application, '__file__', str(root / 'gazou_kiritori.py')):
             window = application.CropperApp()
         try:
             if with_image:
-                photo = create_test_image(root / 'photo.png', size=(1200, 800))
+                photo = create_test_image(root / 'photo.png', size=image_size)
+                if another_image:
+                    create_test_image(root / 'second.png', size=image_size)
                 window.open_image_from_path(str(photo))
             window.show()
             app.processEvents()
