@@ -1,0 +1,180 @@
+from contextlib import contextmanager
+import unittest
+from unittest.mock import patch
+
+import gazou_kiritori as application
+from PyQt6 import QtCore, QtTest, QtWidgets
+
+from app_settings import read_crop_presets
+from crop_geometry import CropBox
+from crop_presets import DEFAULT_CROP_PRESETS
+from tests.helpers import create_test_image, get_qapplication, temporary_directory
+
+
+@contextmanager
+def shown_window(*, with_image=True):
+    app = get_qapplication()
+    with temporary_directory() as root:
+        with patch.object(application, '__file__', str(root / 'gazou_kiritori.py')):
+            window = application.CropperApp()
+        try:
+            if with_image:
+                photo = create_test_image(root / 'photo.png', size=(1200, 800))
+                window.open_image_from_path(str(photo))
+            window.show()
+            app.processEvents()
+            yield window, root
+        finally:
+            window.close()
+            app.processEvents()
+            window.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+class CropPresetPanelTests(unittest.TestCase):
+    def test_overlay_has_the_control_rect_and_never_repositions_the_widgets(self):
+        with shown_window() as (window, _):
+            panel = window.crop_preset_panel
+            widgets = (window.preview_area, window.color_row_widget, window.sub_panel, window.statusBar())
+            QtTest.QTest.qWait(100)
+            before = [widget.geometry() for widget in widgets]
+            window.btn_crop_presets.click()
+            get_qapplication().processEvents()
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(panel.geometry(), window.crop_controls.rect())
+            self.assertEqual([widget.geometry() for widget in widgets], before)
+            covering = window.crop_controls.childAt(window.btn_crop_presets.mapTo(
+                window.crop_controls, window.btn_crop_presets.rect().center(),
+            ))
+            self.assertTrue(covering is panel or panel.isAncestorOf(covering))
+            self.assertNotIn('固定切り出し', [action.text() for action in window.menuBar().actions()])
+            panel.grid.doItemsLayout()
+            self.assertEqual(len({panel.grid.visualItemRect(panel.grid.item(i)).y() for i in range(3)}), 1)
+
+            window.resize(window.width() + 96, window.height() + 60)
+            get_qapplication().processEvents()
+            self.assertEqual(panel.geometry(), window.crop_controls.rect())
+            self.assertGreater(panel.width(), 0)
+            panel.close_button.click()
+            self.assertFalse(panel.isVisible())
+
+    def test_escape_and_outside_click_do_not_cancel_or_start_a_crop(self):
+        with shown_window() as (window, _):
+            window._apply_fixed_size((1024, 1024))
+            panel = window.crop_preset_panel
+            previous = window._crop_state.snapshot
+            window.btn_crop_presets.click()
+            QtTest.QTest.keyClick(panel.close_button, QtCore.Qt.Key.Key_Escape)
+            self.assertFalse(panel.isVisible())
+            self.assertEqual(window._crop_state.snapshot, previous)
+
+            window.btn_crop_presets.click()
+            QtTest.QTest.mouseClick(window.label, QtCore.Qt.MouseButton.LeftButton)
+            self.assertFalse(panel.isVisible())
+            self.assertEqual(window._crop_state.snapshot, previous)
+
+    def test_regular_choice_applies_once_and_same_dimensions_keep_the_position(self):
+        with shown_window() as (window, _):
+            panel = window.crop_preset_panel
+            window.chk_constrain_crop_quick.setChecked(True)
+            window.btn_crop_presets.click()
+            panel.grid.itemClicked.emit(panel.grid.item(0))
+            self.assertFalse(panel.isVisible())
+            self.assertEqual(window._crop_state.snapshot.fixed, CropBox.from_size(88, -112, 1024, 1024))
+            previous = CropBox.from_size(100, -100, 1024, 1024)
+            window._crop_state.edit_box(previous, fixed=True, confirm=True)
+            window.btn_crop_presets.click()
+            panel.grid.itemClicked.emit(panel.grid.item(0))
+            self.assertFalse(panel.isVisible())
+            self.assertEqual(window._crop_state.snapshot.fixed, previous)
+            window.unfix_fixed_mode()
+            self.assertFalse(window._crop_state.snapshot.fixed_mode)
+
+    def test_management_works_without_an_image_and_persists_reorder_delete_and_reset(self):
+        with shown_window(with_image=False) as (window, _):
+            panel = window.crop_preset_panel
+            window.crop_presets.add((32, 16))
+            for i in range(1, 25):
+                window.crop_presets.add((i, 64))
+            window.btn_crop_presets.click()
+            self.assertFalse(panel.grid.item(0).flags() & QtCore.Qt.ItemFlag.ItemIsEnabled)
+            panel.grid.itemClicked.emit(panel.grid.item(0))
+            self.assertTrue(panel.isVisible())
+            panel.mode_button.click()
+            self.assertTrue(panel.grid.item(0).flags() & QtCore.Qt.ItemFlag.ItemIsEnabled)
+            get_qapplication().processEvents()
+            self.assertGreater(panel.grid.verticalScrollBar().maximum(), 0)
+            header_rect, footer_rect = panel.close_button.geometry(), panel.mode_button.geometry()
+            panel.grid.verticalScrollBar().setValue(panel.grid.verticalScrollBar().maximum())
+            self.assertEqual((panel.close_button.geometry(), panel.mode_button.geometry()), (header_rect, footer_rect))
+
+            grid = panel.grid
+            grid.doItemsLayout()
+            grid.scrollToTop()
+            start = grid.visualItemRect(grid.item(0)).center()
+            end = grid.visualItemRect(grid.item(1)).center()
+            QtTest.QTest.mousePress(grid.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=start)
+            QtTest.QTest.mouseMove(grid.viewport(), end)
+            QtTest.QTest.mouseRelease(grid.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=end)
+            self.assertEqual(read_crop_presets(window.settings).sizes[:2], DEFAULT_CROP_PRESETS[:2][::-1])
+            panel.grid.setCurrentRow(0)
+            with patch.object(panel, '_confirm', return_value=True):
+                panel.delete_button.click()
+            self.assertEqual(read_crop_presets(window.settings).sizes[0], DEFAULT_CROP_PRESETS[0])
+            with patch.object(panel, '_confirm', side_effect=[False, True]):
+                panel.reset_button.click()
+                self.assertEqual(len(read_crop_presets(window.settings).sizes), 30)
+                panel.reset_button.click()
+            self.assertEqual(read_crop_presets(window.settings).sizes, DEFAULT_CROP_PRESETS)
+            self.assertIsNone(window._crop_state.snapshot.fixed)
+
+    def test_invalid_input_keeps_dialog_open_and_escape_only_closes_dialog(self):
+        with shown_window(with_image=False) as (window, _):
+            panel = window.crop_preset_panel
+            window.btn_crop_presets.click()
+            observed = []
+
+            def fill_and_cancel():
+                dialog = panel.findChild(QtWidgets.QDialog)
+                width, height = dialog.findChildren(QtWidgets.QLineEdit)
+                buttons = dialog.findChild(QtWidgets.QDialogButtonBox)
+                for value in ('0', '1024'):
+                    width.setText(value)
+                    height.setText('1024')
+                    buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).click()
+                    observed.append((dialog.isVisible(), [label.text() for label in dialog.findChildren(QtWidgets.QLabel)]))
+                QtTest.QTest.keyClick(width, QtCore.Qt.Key.Key_Escape)
+
+            QtCore.QTimer.singleShot(0, fill_and_cancel)
+            panel.add_button.click()
+            self.assertEqual(len(observed), 2)
+            self.assertTrue(all(visible for visible, _ in observed))
+            self.assertTrue(any('整数' in label for label in observed[0][1]))
+            self.assertTrue(any('すでに登録' in label for label in observed[1][1]))
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(window.crop_presets.sizes, DEFAULT_CROP_PRESETS)
+
+    def test_add_and_edit_dialogs_save_without_applying_a_crop(self):
+        with shown_window() as (window, _):
+            panel = window.crop_preset_panel
+            window._apply_fixed_size((1024, 1024))
+            snapshot = window._crop_state.snapshot
+            window.btn_crop_presets.click()
+
+            def enter_size(width, height):
+                dialog = next(d for d in panel.findChildren(QtWidgets.QDialog) if d.isVisible())
+                w, h = dialog.findChildren(QtWidgets.QLineEdit)
+                w.setText(str(width))
+                h.setText(str(height))
+                box = dialog.findChild(QtWidgets.QDialogButtonBox)
+                box.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).click()
+
+            QtCore.QTimer.singleShot(0, lambda: enter_size(640, 480))
+            panel.add_button.click()
+            self.assertEqual(read_crop_presets(window.settings).sizes[-1], (640, 480))
+            panel.mode_button.click()
+            panel.grid.setCurrentRow(panel.grid.count() - 1)
+            QtCore.QTimer.singleShot(0, lambda: enter_size(480, 640))
+            panel.edit_button.click()
+            self.assertEqual(read_crop_presets(window.settings).sizes[-1], (480, 640))
+            self.assertEqual(window._crop_state.snapshot, snapshot)
