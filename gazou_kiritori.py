@@ -34,7 +34,7 @@ from image_save import (
     SourceGeneration, batch_output_path, jpeg_compatible,
     save_encoded_image, write_single_crop,
 )
-from app_settings import StartupSettings
+from app_settings import StartupSettings, read_crop_presets
 from crop_geometry import CropBox, ViewTransform
 from crop_state import CropState
 from qt_crop_state import CropRectProjection, image_box, image_qrect
@@ -5594,6 +5594,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
         self.settings = QtCore.QSettings(ini_path, QtCore.QSettings.Format.IniFormat)
         initial = StartupSettings.read(self.settings)
+        self.crop_presets = read_crop_presets(self.settings)
         self.overwrite_mode = initial.overwrite_mode
 
         self.show_save_dialog_on_load = initial.show_save_dialog_on_load
@@ -6759,16 +6760,8 @@ class CropperApp(QtWidgets.QMainWindow):
         self.crop_action_group = QActionGroup(self)
         self.crop_action_group.setExclusive(True)
         self.crop_actions = {}
-        fixed_sizes = [
-            ("1024 × 1024", (1024, 1024)),
-            ("1216 × 832", (1216, 832)),
-            ("832 × 1216", (832, 1216)),
-            ("1536 × 1536", (1536, 1536)),
-            ("1536 × 1024", (1536, 1024)),
-            ("1024 × 1536", (1024, 1536)),
-        ]
-        for label, size in fixed_sizes:
-            act = QAction(label, self, checkable=True)
+        for size in self.crop_presets.sizes:
+            act = QAction(f"{size[0]} × {size[1]}", self, checkable=True)
             act.triggered.connect(lambda checked, s=size: self.fixed_crop_triggered(s))
             crop_menu.addAction(act)
             self.crop_action_group.addAction(act)
