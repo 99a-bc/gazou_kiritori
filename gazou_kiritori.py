@@ -1885,23 +1885,21 @@ class SquareLabel(QtWidgets.QLabel):
 class CropSidebarScrollArea(QtWidgets.QScrollArea):
     """Keep the full-size preview and crop controls reachable on short screens."""
 
-    def __init__(self):
+    def __init__(self, content: QtWidgets.QWidget):
         super().__init__()
         self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._content_minimum_width = content.minimumSizeHint().width()
+        self.setMinimumWidth(self._content_minimum_width)
         self._previous_maximum = 0
-        self.verticalScrollBar().rangeChanged.connect(self._follow_bottom)
+        self.verticalScrollBar().rangeChanged.connect(self._fit_scrollbar)
+        self.setWidget(content)
 
-    def minimumSizeHint(self):
-        hint = super().minimumSizeHint()
-        if self.widget() is not None:
-            gutter = self.verticalScrollBar().sizeHint().width()
-            hint.setWidth(self.widget().minimumSizeHint().width() + gutter)
-        return hint
-
-    def _follow_bottom(self, _minimum: int, maximum: int) -> None:
+    def _fit_scrollbar(self, _minimum: int, maximum: int) -> None:
         bar = self.verticalScrollBar()
+        gutter = bar.sizeHint().width() if maximum else 0
+        self.setMinimumWidth(self._content_minimum_width + gutter)
         was_at_bottom = bar.value() >= self._previous_maximum
         self._previous_maximum = maximum
         if was_at_bottom:
@@ -6520,11 +6518,6 @@ class CropperApp(QtWidgets.QMainWindow):
         #起動直後だけラベル自体も 384 上限にしておく
         self.preview_label.setMaximumSize(384, 384)
 
-        if hasattr(self, "sub_panel"):
-            self.sub_panel.setMaximumWidth(384 + 14*2)
-        if hasattr(self, "color_row_widget"):
-            self.color_row_widget.setMaximumWidth(384 + 14*2)
-
         self.preview_area.setStyleSheet("border: 2px solid #4b94d9; border-radius: 14px; background: #222;")
         self.preview_label.setStyleSheet("background: transparent; border: none; border-radius: 0px;")
 
@@ -6551,8 +6544,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self.crop_preset_panel.changed.connect(self._update_approximation_controls)
         self.btn_crop_presets.clicked.connect(lambda: self.crop_preset_panel.open_panel(self.image is not None))
 
-        self.crop_sidebar = CropSidebarScrollArea()
-        self.crop_sidebar.setWidget(preview_column_body)
+        self.crop_sidebar = CropSidebarScrollArea(preview_column_body)
         main_layout.addWidget(self.crop_sidebar)
 
         self._qimage_src_pil = None       # メイン表示用のPillow画像を保持
@@ -12078,12 +12070,6 @@ class CropperApp(QtWidgets.QMainWindow):
                 self.preview_area.setMaximumWidth(QtWidgets.QWIDGETSIZE_MAX)
                 self.preview_label.setMaximumSize(QtWidgets.QWIDGETSIZE_MAX, QtWidgets.QWIDGETSIZE_MAX)
                 self._preview_initial_cap = False
-
-        # ← サブパネル／カラーパレット行のキャップも解除
-        if hasattr(self, "sub_panel"):
-            self.sub_panel.setMaximumWidth(QtWidgets.QWIDGETSIZE_MAX)
-        if hasattr(self, "color_row_widget"):
-            self.color_row_widget.setMaximumWidth(QtWidgets.QWIDGETSIZE_MAX)
 
         self.show_image()
         self._sync_fixed_ui_after_image_change()

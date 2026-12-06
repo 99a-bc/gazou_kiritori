@@ -1,6 +1,6 @@
 import unittest
 
-from PyQt6 import QtCore, QtTest
+from PyQt6 import QtCore, QtGui, QtTest
 
 from tests.test_crop_preset_panel import shown_window
 
@@ -19,6 +19,7 @@ class CropPanelVisibilityTests(unittest.TestCase):
                     QtTest.QTest.qWait(140)
                     button = window.btn_crop_presets
                     self.assertTrue(available.contains(QtCore.QRect(button.mapToGlobal(QtCore.QPoint()), button.size())))
+                    self.assertEqual(button.visibleRegion().boundingRect(), button.rect())
                     self.assertEqual(button.size(), window.btn_bg_remove.size())
 
     def test_preview_keeps_its_size_when_scrolling_and_opening_the_overlay(self):
@@ -42,3 +43,63 @@ class CropPanelVisibilityTests(unittest.TestCase):
             self.assertEqual(bar.value(), bar.maximum())
             self.assertEqual(preview.size(), full_size)
             self.assertEqual(window.crop_preset_panel.geometry(), window.crop_controls.rect())
+
+    def test_sidebar_scrollbar_is_hidden_when_the_column_fits(self):
+        with shown_window() as (window, _):
+            sidebar = window.crop_sidebar
+            bar = sidebar.verticalScrollBar()
+            window.resize(1500, 1200)
+            QtTest.QTest.qWait(140)
+            self.assertEqual(bar.maximum(), 0)
+            self.assertFalse(bar.isVisible())
+            self.assertEqual(sidebar.minimumWidth(), sidebar.widget().minimumSizeHint().width())
+            self.assertEqual(window.preview_label.visibleRegion().boundingRect(), window.preview_label.rect())
+            self.assertEqual(window.btn_crop_presets.visibleRegion().boundingRect(), window.btn_crop_presets.rect())
+
+            window.resize(1000, 680)
+            QtTest.QTest.qWait(140)
+            self.assertTrue(bar.isVisible())
+            self.assertEqual(bar.value(), bar.maximum())
+            self.assertEqual(window.btn_crop_presets.visibleRegion().boundingRect(), window.btn_crop_presets.rect())
+
+    def test_preset_list_wheel_does_not_scroll_the_sidebar(self):
+        with shown_window() as (window, _):
+            window.resize(1000, 680)
+            QtTest.QTest.qWait(140)
+            window.btn_crop_presets.click()
+            panel = window.crop_preset_panel
+            bar = window.crop_sidebar.verticalScrollBar()
+            before = bar.value()
+            self.assertGreater(before, 0)
+
+            def wheel_over_list(delta):
+                viewport = panel.grid.viewport()
+                global_pos = viewport.mapToGlobal(viewport.rect().center())
+                handle = window.windowHandle()
+                event = QtGui.QWheelEvent(
+                    QtCore.QPointF(handle.mapFromGlobal(global_pos)), QtCore.QPointF(global_pos),
+                    QtCore.QPoint(), QtCore.QPoint(0, delta), QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.ScrollPhase.NoScrollPhase, False,
+                )
+                QtCore.QCoreApplication.sendEvent(handle, event)
+
+            wheel_over_list(120)
+            self.assertEqual(bar.value(), before)
+            header = panel.rect().topLeft()
+            edge_event = QtGui.QWheelEvent(
+                QtCore.QPointF(header), QtCore.QPointF(panel.mapToGlobal(header)),
+                QtCore.QPoint(), QtCore.QPoint(0, 120), QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.ScrollPhase.NoScrollPhase, False,
+            )
+            QtCore.QCoreApplication.sendEvent(panel, edge_event)
+            self.assertTrue(edge_event.isAccepted())
+            for size in range(300, 330):
+                window.crop_presets.add((size, size))
+            panel.close_panel()
+            window.btn_crop_presets.click()
+            QtTest.QTest.qWait(80)
+            grid_bar = panel.grid.verticalScrollBar()
+            self.assertEqual(grid_bar.value(), 0)
+            wheel_over_list(-120)
+            self.assertGreater(grid_bar.value(), 0)
+            self.assertEqual(bar.value(), before)

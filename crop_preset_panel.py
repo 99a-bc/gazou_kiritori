@@ -224,6 +224,10 @@ class CropPresetPanel(QtWidgets.QFrame):
         if focus is not None and focus.isVisible():
             focus.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
 
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        # The list scrolls first. Keep unused wheel input inside the overlay.
+        event.accept()
+
     def eventFilter(self, target, event):
         kind = event.type()
         types = QtCore.QEvent.Type
