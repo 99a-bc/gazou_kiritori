@@ -1882,6 +1882,32 @@ class SquareLabel(QtWidgets.QLabel):
         self._resize_lock = True
         QtCore.QTimer.singleShot(0, lambda: self._apply_fixed_height(h_target))
 
+class CropSidebarScrollArea(QtWidgets.QScrollArea):
+    """Keep the full-size preview and crop controls reachable on short screens."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._previous_maximum = 0
+        self.verticalScrollBar().rangeChanged.connect(self._follow_bottom)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        if self.widget() is not None:
+            gutter = self.verticalScrollBar().sizeHint().width()
+            hint.setWidth(self.widget().minimumSizeHint().width() + gutter)
+        return hint
+
+    def _follow_bottom(self, _minimum: int, maximum: int) -> None:
+        bar = self.verticalScrollBar()
+        was_at_bottom = bar.value() >= self._previous_maximum
+        self._previous_maximum = maximum
+        if was_at_bottom:
+            bar.setValue(maximum)
+
+
 class SuccessLabel(QtWidgets.QLabel):
     def __init__(self, parent=None):
         super().__init__(
@@ -6502,7 +6528,8 @@ class CropperApp(QtWidgets.QMainWindow):
         self.preview_area.setStyleSheet("border: 2px solid #4b94d9; border-radius: 14px; background: #222;")
         self.preview_label.setStyleSheet("background: transparent; border: none; border-radius: 0px;")
 
-        preview_column = QtWidgets.QVBoxLayout()
+        preview_column_body = QtWidgets.QWidget()
+        preview_column = QtWidgets.QVBoxLayout(preview_column_body)
         preview_column.setContentsMargins(0, 0, 0, 0)
         preview_column.setSpacing(8)
 
@@ -6524,7 +6551,9 @@ class CropperApp(QtWidgets.QMainWindow):
         self.crop_preset_panel.changed.connect(self._update_approximation_controls)
         self.btn_crop_presets.clicked.connect(lambda: self.crop_preset_panel.open_panel(self.image is not None))
 
-        main_layout.addLayout(preview_column, stretch=0)
+        self.crop_sidebar = CropSidebarScrollArea()
+        self.crop_sidebar.setWidget(preview_column_body)
+        main_layout.addWidget(self.crop_sidebar)
 
         self._qimage_src_pil = None       # メイン表示用のPillow画像を保持
         self._qimage_main = None          # 変換後QImage（必要なら保持）
