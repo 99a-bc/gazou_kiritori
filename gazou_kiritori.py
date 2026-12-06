@@ -7153,7 +7153,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self._preview_timer.setInterval(16)  # 約30fps（16にすれば約60fps）
         self._preview_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self._preview_timer.timeout.connect(self._preview_now)
-        self._pending_preview_rect = None  # 直近のプレビュー矩形
+        self._pending_preview = None
         
         # --- 無誤差プレビュー用のベースと倍率 ---
         self._preview_base_pixmap = None
@@ -8248,13 +8248,7 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 pass
             try:
-                if hasattr(self, "safe_update_preview"):
-                    QtCore.QTimer.singleShot(
-                        0,
-                        lambda r=QtCore.QRect(preview_rect_img): self.safe_update_preview(r)
-                    )
-                elif hasattr(self, "_schedule_preview"):
-                    self._schedule_preview(preview_rect_img)
+                self._schedule_preview(preview_rect_img)
             except Exception:
                 pass
 
@@ -14405,17 +14399,21 @@ class CropperApp(QtWidgets.QMainWindow):
         self.show_image()
 
     def _schedule_preview(self, img_rect):
-        self._pending_preview_rect = QtCore.QRect(img_rect) if img_rect else None
+        self._pending_preview = (
+            (self.image, self._crop_state.snapshot, QtCore.QRect(img_rect)) if img_rect else None
+        )
         if not self._preview_timer.isActive():
             self._preview_timer.start()
 
     def _preview_now(self):
-        if self._pending_preview_rect is not None:
-            self.safe_update_preview(self._pending_preview_rect)
-            self._pending_preview_rect = None
-        else:
-            # 直近の更新が無ければ止めて待機（無駄に回さない）
+        request, self._pending_preview = self._pending_preview, None
+        if request is None:
             self._preview_timer.stop()
+            return
+        image, snapshot, rect = request
+        # CropState publishes a new immutable snapshot for every transition.
+        if image is self.image and snapshot is self._crop_state.snapshot:
+            self.safe_update_preview(rect)
 
     def _read_color_setting(self, key: str, default_hex: str) -> QtGui.QColor:
         s = self.settings.value(key, type=str)

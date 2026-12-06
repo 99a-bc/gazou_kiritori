@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 import gazou_kiritori as application
-from PIL import Image
+from PIL import Image, ImageDraw
 from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 
 from app_settings import AUTO_APPROXIMATE_CROP_KEY
@@ -160,7 +160,7 @@ class ApproximationInteractionTests(unittest.TestCase):
                             for origin in (100, 180):
                                 release = self.drag(window, (origin, 120), (origin + 1095, 1065), release=False)
                                 raw = window._crop_state.snapshot.draft
-                                self.assertIsNotNone(window._pending_preview_rect)
+                                self.assertIsNotNone(window._pending_preview)
                                 QtTest.QTest.mouseRelease(window.label, QtCore.Qt.MouseButton.LeftButton, pos=release)
                                 if not automatic:
                                     window._action_panel.btn_approximate.click()
@@ -179,6 +179,97 @@ class ApproximationInteractionTests(unittest.TestCase):
                         with Image.open(output) as saved, window.image.crop(selected.as_tuple()) as expected:
                             self.assertEqual(saved.size, (1024, 1024))
                             self.assertEqual(saved.tobytes(), expected.tobytes())
+
+    def test_preview_follows_state_changes_after_approximation(self):
+        with shown_window(with_image=False) as (window, root):
+            size = (1500, 1350)
+            for name, color in (('a.png', 'red'), ('b.png', 'blue'), ('c.png', 'green')):
+                with Image.new('RGB', size, color) as image:
+                    draw = ImageDraw.Draw(image)
+                    for x in range(0, size[0], 71):
+                        draw.rectangle((x, 0, x + 23, size[1]), fill='yellow')
+                    image.save(root / name)
+            output_dir = root / 'output'
+            output_dir.mkdir()
+            window.save_dest_mode = 'custom'
+            window.save_folder = str(output_dir)
+            window.overwrite_mode = False
+            window.resize(1360, 850)
+
+            def key(key_code):
+                QtTest.QTest.keyClick(window.label, key_code)
+
+            keys = QtCore.Qt.Key
+            for automatic in (False, True):
+                for operation in ('escape', 'arrow', 'next', 'previous', 'new drag',
+                                  'pin', 'nudge', 'preset', 'repeat'):
+                    with self.subTest(automatic=automatic, operation=operation):
+                        window.cancel_crop()
+                        self.assertTrue(window.open_image_from_path(str(root / 'b.png')))
+                        QtTest.QTest.qWait(65)
+                        window.chk_approximate_crop.setChecked(automatic)
+                        self.drag(window, (160, 180), (1255, 1125))
+                        if not automatic:
+                            QtTest.QTest.qWait(55)
+                            key(keys.Key_D)
+                        crop = window._crop_state.snapshot.selection_for_save()
+                        self.assertEqual((crop.right - crop.left, crop.bottom - crop.top), (1024, 1024))
+                        expected = crop
+                        preview_at_cancel = None
+
+                        if operation == 'escape':
+                            preview_at_cancel = window.preview_label.pixmap().toImage()
+                            key(keys.Key_Escape)
+                            expected = None
+                        elif operation == 'arrow':
+                            key(keys.Key_Right)
+                            expected = CropBox.from_size(crop.left + 1, crop.top, 1024, 1024)
+                        elif operation in ('next', 'previous'):
+                            (window.btn_next if operation == 'next' else window.btn_prev).click()
+                            name = 'c.png' if operation == 'next' else 'a.png'
+                            self.assertEqual(application.vfs_display_name(window.image_path, is_dir=False), name)
+                            expected = None
+                        elif operation == 'new drag':
+                            self.drag(window, (370, 310), (990, 830))
+                            expected = window._crop_state.snapshot.draft
+                            self.assertNotEqual(expected, crop)
+                        elif operation == 'pin':
+                            key(keys.Key_F)
+                            self.assertTrue(window._crop_state.snapshot.fixed_mode)
+                        elif operation == 'nudge':
+                            window.nudge_edge('right', 1)
+                            expected = CropBox(crop.left, crop.top, crop.right + 1, crop.bottom)
+                        elif operation == 'preset':
+                            window.btn_crop_presets.click()
+                            grid = window.crop_preset_panel.grid
+                            cell = grid.visualItemRect(grid.item(1))
+                            QtTest.QTest.mouseClick(grid.viewport(), QtCore.Qt.MouseButton.LeftButton,
+                                                    pos=cell.center())
+                            self.assertTrue(window._crop_state.snapshot.fixed_mode)
+                            expected = CropBox.from_size(142, 259, 1216, 832)
+                        else:
+                            key(keys.Key_D)
+                            key(keys.Key_D)
+
+                        QtTest.QTest.qWait(65)
+                        self.assertEqual(window._crop_state.snapshot.selection_for_save(), expected)
+                        painted = window.preview_label.pixmap().toImage()
+                        if preview_at_cancel is None:
+                            window.update_preview(application.image_qrect(expected))
+                            self.assertEqual(painted, window.preview_label.pixmap().toImage())
+                        else:
+                            self.assertEqual(painted, preview_at_cancel)
+                        if expected is None:
+                            self.assertEqual(window.crop_size_label.text(), '0 x 0')
+                        else:
+                            with window.image.crop(expected.as_tuple()) as reference:
+                                self.assertEqual(window.crop_size_label.text(),
+                                                 f'{reference.width} x {reference.height}')
+                                ok, saved_path = window.save_cropped(None)
+                                self.assertTrue(ok, saved_path)
+                                with Image.open(saved_path) as saved:
+                                    self.assertEqual(saved.size, reference.size)
+                                    self.assertEqual(saved.tobytes(), reference.tobytes())
 
     def test_snap_blocks_both_operations_and_off_restores_only_the_preference(self):
         with shown_window() as (window, _):
