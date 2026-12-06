@@ -1885,8 +1885,9 @@ class SquareLabel(QtWidgets.QLabel):
 class CropSidebarScrollArea(QtWidgets.QScrollArea):
     """Keep the full-size preview and crop controls reachable on short screens."""
 
-    def __init__(self, content: QtWidgets.QWidget):
+    def __init__(self, content: QtWidgets.QWidget, preset_panel: CropPresetPanel):
         super().__init__()
+        self._preset_panel = preset_panel
         self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1894,7 +1895,28 @@ class CropSidebarScrollArea(QtWidgets.QScrollArea):
         self.setMinimumWidth(self._content_minimum_width)
         self._previous_maximum = 0
         self.verticalScrollBar().rangeChanged.connect(self._fit_scrollbar)
+        self.verticalScrollBar().valueChanged.connect(self._keep_panel_in_view)
         self.setWidget(content)
+        preset_panel.visibility_changed.connect(self._on_panel_visibility_changed)
+
+    def _on_panel_visibility_changed(self, visible: bool) -> None:
+        controls = self._preset_panel.parentWidget()
+        self.setMinimumHeight(controls.minimumSizeHint().height() if visible else 0)
+        bar = self.verticalScrollBar()
+        bar.setEnabled(not visible)
+        if visible:
+            bar.setValue(bar.maximum())
+
+    def _keep_panel_in_view(self, value: int) -> None:
+        bar = self.verticalScrollBar()
+        if self._preset_panel.isVisible() and value != bar.maximum():
+            bar.setValue(bar.maximum())
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        if self._preset_panel.isVisible():
+            event.accept()
+        else:
+            super().wheelEvent(event)
 
     def _fit_scrollbar(self, _minimum: int, maximum: int) -> None:
         bar = self.verticalScrollBar()
@@ -1902,7 +1924,7 @@ class CropSidebarScrollArea(QtWidgets.QScrollArea):
         self.setMinimumWidth(self._content_minimum_width + gutter)
         was_at_bottom = bar.value() >= self._previous_maximum
         self._previous_maximum = maximum
-        if was_at_bottom:
+        if was_at_bottom or self._preset_panel.isVisible():
             bar.setValue(maximum)
 
 
@@ -6544,7 +6566,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self.crop_preset_panel.changed.connect(self._update_approximation_controls)
         self.btn_crop_presets.clicked.connect(lambda: self.crop_preset_panel.open_panel(self.image is not None))
 
-        self.crop_sidebar = CropSidebarScrollArea(preview_column_body)
+        self.crop_sidebar = CropSidebarScrollArea(preview_column_body, self.crop_preset_panel)
         main_layout.addWidget(self.crop_sidebar)
 
         self._qimage_src_pil = None       # メイン表示用のPillow画像を保持

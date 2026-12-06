@@ -1,11 +1,66 @@
 import unittest
 
-from PyQt6 import QtCore, QtGui, QtTest
+from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 
 from tests.test_crop_preset_panel import shown_window
 
 
 class CropPanelVisibilityTests(unittest.TestCase):
+    def test_open_panel_keeps_sidebar_anchored_and_restores_scrolling_on_close(self):
+        with shown_window() as (window, _):
+            sidebar = window.crop_sidebar
+            bar = sidebar.verticalScrollBar()
+            panel = window.crop_preset_panel
+            window.resize(1000, 680)
+            QtTest.QTest.qWait(140)
+            self.assertGreater(bar.maximum(), 0)
+
+            def wheel_up():
+                viewport = sidebar.viewport()
+                local = viewport.rect().center()
+                wheel = QtGui.QWheelEvent(
+                    QtCore.QPointF(local), QtCore.QPointF(viewport.mapToGlobal(local)),
+                    QtCore.QPoint(), QtCore.QPoint(0, 120), QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.ScrollPhase.NoScrollPhase, False,
+                )
+                QtCore.QCoreApplication.sendEvent(viewport, wheel)
+
+            def assert_controls_visible():
+                self.assertEqual(bar.value(), bar.maximum())
+                for button in (panel.close_button, panel.add_button, panel.mode_button, panel.reset_button):
+                    self.assertEqual(button.visibleRegion().boundingRect(), button.rect())
+
+            window.btn_crop_presets.click()
+            assert_controls_visible()
+            wheel_up()
+            assert_controls_visible()
+            self.assertFalse(bar.isEnabled())
+            QtTest.QTest.keyClick(sidebar, QtCore.Qt.Key.Key_PageUp)
+            bar.triggerAction(QtWidgets.QAbstractSlider.SliderAction.SliderToMinimum)
+            assert_controls_visible()
+            bar.setValue(0)
+            assert_controls_visible()
+
+            window.resize(1000, 360)
+            QtTest.QTest.qWait(140)
+            assert_controls_visible()
+            window.resize(1500, 1200)
+            QtTest.QTest.qWait(140)
+            self.assertFalse(bar.isVisible())
+            assert_controls_visible()
+            window.resize(1000, 580)
+            QtTest.QTest.qWait(140)
+            assert_controls_visible()
+
+            QtTest.QTest.keyClick(panel.close_button, QtCore.Qt.Key.Key_Escape)
+            self.assertFalse(panel.isVisible())
+            self.assertTrue(bar.isEnabled())
+            wheel_up()
+            self.assertLess(bar.value(), bar.maximum())
+            bar.setValue(0)
+            window.btn_crop_presets.click()
+            assert_controls_visible()
+
     def test_preset_button_fits_usable_screen_on_open_and_maximize(self):
         with shown_window() as (window, _):
             available = window.screen().availableGeometry()

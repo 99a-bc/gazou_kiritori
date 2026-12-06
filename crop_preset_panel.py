@@ -135,6 +135,7 @@ class _PresetGrid(QtWidgets.QListWidget):
 class CropPresetPanel(QtWidgets.QFrame):
     applied = QtCore.pyqtSignal()
     changed = QtCore.pyqtSignal()
+    visibility_changed = QtCore.pyqtSignal(bool)
 
     def __init__(self, host: QtWidgets.QWidget, presets: CropPresets,
                  apply_size: Callable[[PresetSize], bool]):
@@ -223,6 +224,14 @@ class CropPresetPanel(QtWidgets.QFrame):
         focus, self._return_focus = self._return_focus, None
         if focus is not None and focus.isVisible():
             focus.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self.visibility_changed.emit(True)
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        super().hideEvent(event)
+        self.visibility_changed.emit(False)
 
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         # The list scrolls first. Keep unused wheel input inside the overlay.
