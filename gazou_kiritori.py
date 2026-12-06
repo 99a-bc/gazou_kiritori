@@ -8269,10 +8269,6 @@ class CropperApp(QtWidgets.QMainWindow):
                     self.update_crop_size_label(preview_rect_img, img_space=True)
             except Exception:
                 pass
-            try:
-                self._schedule_preview(preview_rect_img)
-            except Exception:
-                pass
 
             # 調整モード
             try:
@@ -8289,6 +8285,9 @@ class CropperApp(QtWidgets.QMainWindow):
                     self.ensure_nudge_visibility()
             except Exception:
                 pass
+
+            # restore_selection で固定枠と持ち越し位置を確定し、UI 復元後の状態で予約する。
+            self._schedule_preview(preview_rect_img)
 
         # ------- 小ヘルパ：_restore_adjust_state か、だめなら手動で -------
         def _try_restore(preserve_dict, *, fallback_rect_img=None, fallback_fixed=False):
@@ -8428,18 +8427,6 @@ class CropperApp(QtWidgets.QMainWindow):
 
             if isinstance(preserve, dict):
                 _try_restore(preserve, fallback_rect_img=prev_rect_img, fallback_fixed=prev_fixed)
-
-                # ★修正：base は「復元前の矩形」ではなく「復元後に実際に採用された矩形」で更新する
-                try:
-                    cur_fixed = getattr(self.label, "fixed_crop_rect_img", None)
-                    if getattr(self.label, "fixed_crop_mode", False) and cur_fixed is not None and not cur_fixed.isNull():
-                        self._crop_state.remember_fixed()
-                        log_debug(
-                            "[open/light] restored fixed rect base =",
-                            tuple(self.label.fixed_crop_rect_img_base.getRect())
-                        )
-                except Exception as e:
-                    log_debug("[open/light] restore fixed rect base error:", repr(e))
 
                 # ★ 保存直後 reopen 用の rich preserve は、次の1回のナビにも残す
                 try:

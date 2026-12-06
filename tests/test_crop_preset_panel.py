@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import gazou_kiritori as application
+from PIL import Image, ImageDraw
 from PyQt6 import QtCore, QtTest, QtWidgets
 
 from app_settings import read_crop_presets
@@ -34,6 +35,45 @@ def shown_window(*, with_image=True, image_size=(1200, 800), another_image=False
 
 
 class CropPresetPanelTests(unittest.TestCase):
+    def test_fixed_preview_follows_next_and_previous_image(self):
+        with shown_window(with_image=False) as (window, root):
+            for name, color in (("a.png", "blue"), ("b.png", "red")):
+                with Image.new("RGB", (1500, 1350), color) as image:
+                    ImageDraw.Draw(image).polygon([(10, 0), (1190, 1300), (100, 900)], "yellow")
+                    image.save(root / name)
+            output = root / "output"
+            output.mkdir()
+            window.save_dest_mode = "custom"
+            window.save_folder = str(output)
+            window.overwrite_mode = False
+            self.assertTrue(window.open_image_from_path(str(root / "a.png")))
+            box = CropBox.from_size(238, 163, 1024, 1024)
+            for constrained in (False, True):
+                window.constrain_crop_to_image = constrained
+                self.assertTrue(window._apply_fixed_size((1024, 1024)))
+                QtTest.QTest.qWait(100)
+                for button, name, color in ((window.btn_next, "b.png", "#ff0000"),
+                                            (window.btn_prev, "a.png", "#0000ff")):
+                    with self.subTest(constrained=constrained, image=name):
+                        button.click()
+                        QtTest.QTest.qWait(100)
+                        state = window._crop_state.snapshot
+                        self.assertTrue(state.fixed_mode)
+                        self.assertEqual((state.fixed, state.carry, state.selection_for_save()),
+                                         (box, box, box))
+                        self.assertEqual(window.crop_size_label.text(), "1024 x 1024")
+                        painted = window.preview_label.pixmap().toImage()
+                        self.assertFalse(painted.isNull())
+                        self.assertEqual(painted.pixelColor(painted.width() // 2,
+                                                            painted.height() // 2).name(), color)
+                        window.update_preview(application.image_qrect(box))
+                        self.assertEqual(painted, window.preview_label.pixmap().toImage())
+                        ok, path = window.save_cropped(None)
+                        self.assertTrue(ok, path)
+                        with Image.open(root / name) as source, Image.open(path) as saved:
+                            self.assertEqual(saved.size, (1024, 1024))
+                            self.assertEqual(saved.tobytes(), source.crop(box.as_tuple()).tobytes())
+
     def test_overlay_has_the_control_rect_and_never_repositions_the_widgets(self):
         with shown_window() as (window, _):
             panel = window.crop_preset_panel
