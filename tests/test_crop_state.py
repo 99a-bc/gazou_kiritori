@@ -38,6 +38,12 @@ class CropStateTests(unittest.TestCase):
                     self.assertEqual(snapshot.carry, chosen)
                     self.assertEqual(snapshot.selection_for_save(), chosen)
                     get_qapplication().processEvents()
+                window.overwrite_mode = False
+                ok, output = window.save_cropped(None)
+                self.assertTrue(ok, output)
+                with Image.open(output) as saved, window.image.crop(chosen.as_tuple()) as expected:
+                    self.assertEqual(saved.size, (1024, 1024))
+                    self.assertEqual(saved.tobytes(), expected.tobytes())
                 self.assertEqual(window.crop_presets.sizes, DEFAULT_CROP_PRESETS)
 
     def test_fixed_fit_handles_smaller_equal_and_oversized_axes_independently(self):

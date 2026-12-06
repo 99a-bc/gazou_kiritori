@@ -65,9 +65,14 @@ class ApproximationInteractionTests(unittest.TestCase):
     @staticmethod
     def drag(window, start, end, *, release=True):
         label = window.label
-        left = QtCore.Qt.MouseButton.LeftButton
         first = QtCore.QPoint(*label.image_to_label_coords(*start))
         last = QtCore.QPoint(*label.image_to_label_coords(*end))
+        ApproximationInteractionTests.drag_label(label, first, last, release=release)
+        return last
+
+    @staticmethod
+    def drag_label(label, first, last, *, release=True):
+        left = QtCore.Qt.MouseButton.LeftButton
         QtTest.QTest.mousePress(label, left, pos=first)
         move = QtGui.QMouseEvent(
             QtCore.QEvent.Type.MouseMove, QtCore.QPointF(last), QtCore.QPointF(label.mapToGlobal(last)),
@@ -76,7 +81,38 @@ class ApproximationInteractionTests(unittest.TestCase):
         QtCore.QCoreApplication.sendEvent(label, move)
         if release:
             QtTest.QTest.mouseRelease(label, left, pos=last)
-        return last
+
+    def test_adjustment_handles_and_existing_fixed_drag_do_not_approximate(self):
+        with shown_window(image_size=(1600, 1450)) as (window, _):
+            window.resize(1360, 850)
+            QtTest.QTest.qWait(140)
+            window.chk_approximate_crop.setChecked(True)
+            label = window.label
+            box = CropBox.from_size(320, 320, 660, 560)
+            with patch.object(application, 'approximate_crop', wraps=approximate_crop) as compute:
+                for handle, dx, dy in (
+                    ('tl', -1, -1), ('tr', 1, -1), ('bl', -1, 1), ('br', 1, 1),
+                    ('ml', -1, 0), ('mr', 1, 0), ('tm', 0, -1), ('bm', 0, 1),
+                ):
+                    with self.subTest(handle=handle):
+                        self.select(window, box)
+                        window.set_adjust_mode(True)
+                        rect = label._edit_rect_label()
+                        x = (rect.left(), rect.center().x(), rect.right())[dx + 1]
+                        y = (rect.top(), rect.center().y(), rect.bottom())[dy + 1]
+                        first = QtCore.QPoint(x, y)
+                        self.assertEqual(label._hit_handle(first), handle)
+                        self.drag_label(label, first, first + QtCore.QPoint(10 * dx, 10 * dy))
+                        self.assertNotEqual(window._crop_state.snapshot.confirmed, box)
+                        window.set_adjust_mode(False)
+                self.select(window, box)
+                window.pin_current_rect()
+                first = label._fixed_rect_labelcoords().center()
+                self.drag_label(label, first, first + QtCore.QPoint(10, 10))
+                fixed = window._crop_state.snapshot.fixed
+                self.assertNotEqual(fixed, box)
+                self.assertEqual(fixed, CropBox.from_size(fixed.left, fixed.top, 660, 560))
+                compute.assert_not_called()
 
     def test_manual_button_d_and_auto_release_use_the_same_free_crop(self):
         with shown_window(image_size=(1600, 1450)) as (window, _):
