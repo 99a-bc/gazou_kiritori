@@ -3438,11 +3438,8 @@ class CropLabel(QtWidgets.QLabel):
             nx, ny = ix - dx, iy - dy
 
             new_rect = QtCore.QRect(nx, ny, w, h)
-            clipped = False
             if self._constrain_enabled():
-                new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
-                if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-                    self.mainwin.show_crop_clip_notice()
+                new_rect = self._fit_fixed_rect(new_rect)
 
             self._crop_state.edit_box(image_box(new_rect), fixed=True, confirm=True)
 
@@ -3500,13 +3497,12 @@ class CropLabel(QtWidgets.QLabel):
                     new_rect.setHeight(1)
 
                 if self._constrain_enabled():
-                    new_rect = self._clamp_aspect_resize_rect(
-                        QtCore.QPoint(ax, ay),
-                        x2,
-                        y2,
-                        clamp_handle,
-                        ratio,
-                    )
+                    if self.fixed_crop_mode:
+                        new_rect = self._fit_fixed_rect(new_rect)
+                    else:
+                        new_rect = self._clamp_aspect_resize_rect(
+                            QtCore.QPoint(ax, ay), x2, y2, clamp_handle, ratio,
+                        )
 
                 if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
                     self._crop_state.edit_box(image_box(new_rect), fixed=True)
@@ -3555,7 +3551,10 @@ class CropLabel(QtWidgets.QLabel):
             )
 
             if self._constrain_enabled():
-                new_rect = self._clamp_edge_resize_rect(new_rect, clamp_handle)
+                if self.fixed_crop_mode:
+                    new_rect = self._fit_fixed_rect(new_rect)
+                else:
+                    new_rect = self._clamp_edge_resize_rect(new_rect, clamp_handle)
             if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
                 self._crop_state.edit_box(image_box(new_rect), fixed=True)
                 x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
@@ -3608,11 +3607,8 @@ class CropLabel(QtWidgets.QLabel):
                 img_left, img_top = self.label_to_image_coords(new_topleft.x(), new_topleft.y())
                 crop_w, crop_h = self.fixed_crop_size
                 new_rect = QtCore.QRect(img_left, img_top, crop_w, crop_h)
-                clipped = False
                 if self._constrain_enabled():
-                    new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
-                    if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-                        self.mainwin.show_crop_clip_notice()
+                    new_rect = self._fit_fixed_rect(new_rect)
                 self._crop_state.edit_box(image_box(new_rect), fixed=True)
                 self.update()
                 x1, y1 = self.image_to_label_coords(self.fixed_crop_rect_img.left(),  self.fixed_crop_rect_img.top())
@@ -4141,6 +4137,12 @@ class CropLabel(QtWidgets.QLabel):
         box, clipped = image_box(rect).fitted_inside(image_box(bounds))
         return image_qrect(box), clipped
 
+    def _fit_fixed_rect(self, rect: QtCore.QRect) -> QtCore.QRect:
+        bounds = self._crop_image_bounds()
+        if bounds is None:
+            return QtCore.QRect(rect)
+        return image_qrect(image_box(rect).fit_preserving_size(image_box(bounds)))
+
     def _effective_resize_handle_from_cross(
         self,
         start_rect: QtCore.QRect | None,
@@ -4417,12 +4419,9 @@ class CropLabel(QtWidgets.QLabel):
         top  = (img_h - crop_h) // 2
         
         new_rect = QtCore.QRect(left, top, crop_w, crop_h)
-        clipped = False
         if self._constrain_enabled():
-            new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
+            new_rect = self._fit_fixed_rect(new_rect)
         self._crop_state.start_fixed(image_box(new_rect))
-        if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-            self.mainwin.show_crop_clip_notice()
         try:
             self.fixed_crop_size = (int(self.fixed_crop_rect_img.width()), int(self.fixed_crop_rect_img.height()))
         except Exception:
@@ -4559,9 +4558,7 @@ class CropLabel(QtWidgets.QLabel):
             elif key == QtCore.Qt.Key.Key_Down:  rect.moveTop (rect.top()  + step);  moved = True
             if moved:
                 if self._constrain_enabled():
-                    rect, clipped = self._adjust_existing_rect_into_image(rect)
-                    if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-                        self.mainwin.show_crop_clip_notice()
+                    rect = self._fit_fixed_rect(rect)
                 is_fixed = True
 
         # --- 通常ドラッグ矩形：画像座標で平行移動 ---
@@ -8135,8 +8132,10 @@ class CropperApp(QtWidgets.QMainWindow):
             # ★ 復元時も、現在画像サイズに対して制限モード補正を必ず通す
             try:
                 if bool(getattr(self, "constrain_crop_to_image", False)):
-                    # 復元済み矩形は fixed / 通常ともに「既存サイズを持つ矩形」として扱う
-                    new_rect, clipped = self.label._adjust_existing_rect_into_image(rect_img)
+                    if is_fixed:
+                        new_rect = self.label._fit_fixed_rect(rect_img)
+                    else:
+                        new_rect, clipped = self.label._adjust_existing_rect_into_image(rect_img)
 
                     if new_rect is not None and not new_rect.isNull():
                         rect_img = QtCore.QRect(new_rect)
@@ -12571,10 +12570,14 @@ class CropperApp(QtWidgets.QMainWindow):
         constrain = bool(getattr(self, "constrain_crop_to_image", False))
         image = getattr(self, "image", None)
         bounds = image.size if constrain and image is not None else None
-        result = image_box(r).nudge_edge(side, delta_px, bounds)
+        result = image_box(r).nudge_edge(side, delta_px, None if fixed else bounds)
         if result is None:
             return 0
         box, old_edge, new_edge = result
+        if fixed and bounds is not None:
+            box = box.fit_preserving_size(CropBox.from_size(0, 0, *bounds))
+            new_edge = {"top": box.top, "bottom": box.bottom - 1,
+                        "left": box.left, "right": box.right - 1}[side]
         applied_for_counter = new_edge - old_edge
         new_rect = image_qrect(box)
 
@@ -14390,7 +14393,7 @@ class CropperApp(QtWidgets.QMainWindow):
         bounds = QtCore.QRect(0, 0, int(img.width), int(img.height))
 
         if getattr(self.label, "fixed_crop_mode", False) and getattr(self.label, "fixed_crop_rect_img", None) is not None:
-            new_rect, clipped = self.label._adjust_existing_rect_into_image(self.label.fixed_crop_rect_img)
+            new_rect = self.label._fit_fixed_rect(self.label.fixed_crop_rect_img)
             if new_rect is not None:
                 if QtCore.QRect(self.label.fixed_crop_rect_img) != QtCore.QRect(new_rect):
                     changed = True

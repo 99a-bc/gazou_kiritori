@@ -512,14 +512,35 @@ class CropModeStateCharacterizationTests(_CropLabelTestCase):
         )
         self.assertEqual(self.mainwin.clip_notice_count, 0)
 
-    def test_oversized_fixed_crop_is_full_image_when_constrained(self) -> None:
+    def test_oversized_fixed_crop_covers_image_without_shrinking_when_constrained(self) -> None:
         self._configure_view(image_size=(5, 4))
         self.mainwin.constrain_crop_to_image = True
         self.label.start_fixed_crop((8, 7))
 
-        self.assertRect(self.label.fixed_crop_rect_img, (0, 0, 5, 4))
-        self.assertEqual(self.label.fixed_crop_size, (5, 4))
-        self.assertEqual(self.mainwin.clip_notice_count, 1)
+        self.assertRect(self.label.fixed_crop_rect_img, (-2, -2, 8, 7))
+        self.assertEqual(self.label.fixed_crop_size, (8, 7))
+        self.assertEqual(self.mainwin.clip_notice_count, 0)
+
+    def test_oversized_fixed_crop_drag_and_arrows_stop_at_covering_limits(self) -> None:
+        self._configure_view(image_size=(1200, 800))
+        self.mainwin.constrain_crop_to_image = True
+        self.label.start_fixed_crop((1024, 1024))
+        self.assertRect(self.label.fixed_crop_rect_img, (88, -112, 1024, 1024))
+
+        self.label._moving_fixed_rect = True
+        self.label._move_anchor_img = (0, 0)
+        self.label.mouseMoveEvent(_MouseMoveEvent(-500, -500))
+        self.assertRect(self.label.fixed_crop_rect_img, (0, -224, 1024, 1024))
+        self.label.mouseMoveEvent(_MouseMoveEvent(3000, 3000))
+        self.assertRect(self.label.fixed_crop_rect_img, (176, 0, 1024, 1024))
+        self.label._moving_fixed_rect = False
+
+        for key in (QtCore.Qt.Key.Key_Right, QtCore.Qt.Key.Key_Down):
+            self.label.keyPressEvent(QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress, key, QtCore.Qt.KeyboardModifier.NoModifier,
+            ))
+        self.assertRect(self.label.fixed_crop_rect_img, (176, 0, 1024, 1024))
+        self.assertEqual(self.mainwin.clip_notice_count, 0)
 
     def test_fixed_start_keeps_free_copy_but_fixed_rect_takes_precedence(
         self,

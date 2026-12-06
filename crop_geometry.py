@@ -63,6 +63,16 @@ class CropBox:
     def as_tuple(self) -> tuple[int, int, int, int]:
         return self.left, self.top, self.right, self.bottom
 
+    def fit_preserving_size(self, bounds: "CropBox") -> "CropBox":
+        """Keep a fixed crop inside each fitting axis and covering each oversized axis."""
+        width = self.right - self.left
+        height = self.bottom - self.top
+        if width <= 0 or height <= 0:
+            return self
+        left = _fit_fixed_start(self.left, width, bounds.left, bounds.right)
+        top = _fit_fixed_start(self.top, height, bounds.top, bounds.bottom)
+        return CropBox.from_size(left, top, width, height)
+
     def nudge_edge(
         self, side: str, delta: int, image_size: tuple[int, int] | None,
     ) -> tuple["CropBox", int, int] | None:
@@ -126,3 +136,8 @@ def _fit_axis(start: int, end: int, lower: int, upper: int) -> tuple[int, int, b
     fitted_start, fitted_end = max(start, lower), min(end, upper)
     clipped = (fitted_start, fitted_end) != (start, end)
     return fitted_start, max(fitted_end, fitted_start + 1), clipped
+
+
+def _fit_fixed_start(start: int, size: int, lower: int, upper: int) -> int:
+    aligned_end = upper - size
+    return min(max(start, min(lower, aligned_end)), max(lower, aligned_end))
