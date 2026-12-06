@@ -13855,7 +13855,6 @@ class CropperApp(QtWidgets.QMainWindow):
                 return True
 
         self.label.start_fixed_crop(size)
-        self._crop_state.confirm_selection(self._crop_state.snapshot.fixed)
         self.update_crop_size_label(self._crop_rect_img, img_space=True)
         self._schedule_preview(self._crop_rect_img)
         rect = self.label.fixed_crop_rect

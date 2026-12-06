@@ -7,14 +7,39 @@ from unittest.mock import patch
 
 import gazou_kiritori as application
 from PIL import Image
-from PyQt6.QtCore import QPoint, QRect
+from PyQt6 import QtTest
+from PyQt6.QtCore import QPoint, QRect, Qt
 
 from crop_geometry import CropBox
+from crop_presets import DEFAULT_CROP_PRESETS
 from crop_state import CropState
+from tests.test_crop_preset_panel import shown_window
 from tests.helpers import get_qapplication, temporary_directory
 
 
 class CropStateTests(unittest.TestCase):
+    def test_preset_replaces_a_pinned_size_in_next_image_carry_with_or_without_constraint(self):
+        for constrain in (False, True):
+            with self.subTest(constrain=constrain), shown_window(image_size=(1600, 1450), another_image=True) as (window, root):
+                window.chk_constrain_crop_quick.setChecked(constrain)
+                window.label.drag_rect_img = QRect(200, 220, 900, 700)
+                window.pin_current_rect()
+                panel = window.crop_preset_panel
+                window.btn_crop_presets.click()
+                cell = panel.grid.visualItemRect(panel.grid.item(0))
+                QtTest.QTest.mouseClick(panel.grid.viewport(), Qt.MouseButton.LeftButton, pos=cell.center())
+                chosen = CropBox.from_size(288, 213, 1024, 1024)
+                self.assertEqual(window._crop_state.snapshot.fixed, chosen)
+                for image in ('second.png', 'photo.png'):
+                    window._prepare_preserve_for_nav()
+                    self.assertTrue(window.open_image_from_path(str(root / image), focus_in_browser=True))
+                    snapshot = window._crop_state.snapshot
+                    self.assertEqual(snapshot.fixed, chosen)
+                    self.assertEqual(snapshot.carry, chosen)
+                    self.assertEqual(snapshot.selection_for_save(), chosen)
+                    get_qapplication().processEvents()
+                self.assertEqual(window.crop_presets.sizes, DEFAULT_CROP_PRESETS)
+
     def test_fixed_fit_handles_smaller_equal_and_oversized_axes_independently(self):
         bounds = CropBox.from_size(0, 0, 10, 8)
         for width, height, low, high in (
