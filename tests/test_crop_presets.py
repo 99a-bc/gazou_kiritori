@@ -13,6 +13,10 @@ from tests.helpers import create_test_image, get_qapplication, temporary_directo
 class CropPresetTests(unittest.TestCase):
     def test_defaults_order_and_explicitly_empty_list(self):
         self.assertEqual(CropPresets().sizes, (
+            (512, 512), (768, 512), (512, 768),
+            (640, 640), (896, 640), (640, 896),
+            (768, 768), (1024, 768), (768, 1024),
+            (896, 896), (1152, 896), (896, 1152),
             (1024, 1024), (1216, 832), (832, 1216),
             (1536, 1536), (1536, 1024), (1024, 1536),
         ))
@@ -51,7 +55,7 @@ class CropPresetTests(unittest.TestCase):
             self.assertFalse(StartupSettings.read(settings).auto_approximate_crop)
             settings.setValue(AUTO_APPROXIMATE_CROP_KEY, True)
             settings.setValue('unrelated', 'keep')
-            for values in (((640, 480), (320, 200)), ()):
+            for values in (DEFAULT_CROP_PRESETS[-6:], ((640, 480), (320, 200)), ()):
                 write_crop_presets(settings, CropPresets(values))
                 settings.sync()
                 restored = QSettings(path, QSettings.Format.IniFormat)

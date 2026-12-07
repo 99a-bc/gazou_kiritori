@@ -28,7 +28,7 @@ class CropStateTests(unittest.TestCase):
                 window.btn_crop_presets.click()
                 cell = panel.grid.visualItemRect(panel.grid.item(0))
                 QtTest.QTest.mouseClick(panel.grid.viewport(), Qt.MouseButton.LeftButton, pos=cell.center())
-                chosen = CropBox.from_size(288, 213, 1024, 1024)
+                chosen = CropBox.from_size(544, 469, 512, 512)
                 self.assertEqual(window._crop_state.snapshot.fixed, chosen)
                 for image in ('second.png', 'photo.png'):
                     window._prepare_preserve_for_nav()
@@ -42,7 +42,7 @@ class CropStateTests(unittest.TestCase):
                 ok, output = window.save_cropped(None)
                 self.assertTrue(ok, output)
                 with Image.open(output) as saved, window.image.crop(chosen.as_tuple()) as expected:
-                    self.assertEqual(saved.size, (1024, 1024))
+                    self.assertEqual(saved.size, (512, 512))
                     self.assertEqual(saved.tobytes(), expected.tobytes())
                 self.assertEqual(window.crop_presets.sizes, DEFAULT_CROP_PRESETS)
 

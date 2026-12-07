@@ -17,12 +17,16 @@ class ApproximationGeometryTests(unittest.TestCase):
     def test_standard_choices_and_oversized_candidate_exclusion(self):
         source = CropBox.from_size(100, 100, 1100, 950)
         self.assertEqual(approximate_crop(source, (1500, 1200), False, DEFAULT_CROP_PRESETS),
-                         CropBox.from_size(138, 63, 1024, 1024))
-        self.assertEqual(approximate_crop(source, (1400, 1200), True, DEFAULT_CROP_PRESETS),
-                         approximate_crop(source, (1400, 1200), True, DEFAULT_CROP_PRESETS[:2]))
+                         CropBox.from_size(74, 127, 1152, 896))
+        fitting = tuple((w, h) for w, h in DEFAULT_CROP_PRESETS if w <= 1400 and h <= 1200)
+        oversized = CropBox.from_size(0, 0, 1536, 1536)
+        self.assertEqual(approximate_crop(oversized, (1400, 1200), False, DEFAULT_CROP_PRESETS),
+                         oversized)
+        self.assertEqual(approximate_crop(oversized, (1400, 1200), True, DEFAULT_CROP_PRESETS),
+                         approximate_crop(oversized, (1400, 1200), True, fitting))
         second = CropBox.from_size(25, 25, 1216, 832)
         self.assertEqual(approximate_crop(second, (1400, 1200), True, DEFAULT_CROP_PRESETS), second)
-        self.assertIsNone(approximate_crop(source, (800, 600), True, DEFAULT_CROP_PRESETS))
+        self.assertIsNone(approximate_crop(source, (511, 511), True, DEFAULT_CROP_PRESETS))
 
     def test_position_compensation_can_reverse_iou_ranking(self):
         source = CropBox.from_size(-4, -2, 5, 3)
@@ -172,12 +176,12 @@ class ApproximationInteractionTests(unittest.TestCase):
                             preview.assert_called()
                             self.assertEqual(application.image_box(preview.call_args.args[0]), selected)
                         self.assertEqual(window._crop_state.snapshot.draft, selected)
-                        self.assertEqual(window.crop_size_label.text(), '1024 x 1024')
+                        self.assertEqual(window.crop_size_label.text(), '1152 x 896')
                         window.overwrite_mode = False
                         ok, output = window.save_cropped(None)
                         self.assertTrue(ok, output)
                         with Image.open(output) as saved, window.image.crop(selected.as_tuple()) as expected:
-                            self.assertEqual(saved.size, (1024, 1024))
+                            self.assertEqual(saved.size, (1152, 896))
                             self.assertEqual(saved.tobytes(), expected.tobytes())
 
     def test_preview_follows_state_changes_after_approximation(self):
@@ -213,7 +217,7 @@ class ApproximationInteractionTests(unittest.TestCase):
                             QtTest.QTest.qWait(55)
                             key(keys.Key_D)
                         crop = window._crop_state.snapshot.selection_for_save()
-                        self.assertEqual((crop.right - crop.left, crop.bottom - crop.top), (1024, 1024))
+                        self.assertEqual((crop.right - crop.left, crop.bottom - crop.top), (1152, 896))
                         expected = crop
                         preview_at_cancel = None
 
@@ -223,7 +227,7 @@ class ApproximationInteractionTests(unittest.TestCase):
                             expected = None
                         elif operation == 'arrow':
                             key(keys.Key_Right)
-                            expected = CropBox.from_size(crop.left + 1, crop.top, 1024, 1024)
+                            expected = CropBox.from_size(crop.left + 1, crop.top, 1152, 896)
                         elif operation in ('next', 'previous'):
                             (window.btn_next if operation == 'next' else window.btn_prev).click()
                             name = 'c.png' if operation == 'next' else 'a.png'
@@ -242,7 +246,9 @@ class ApproximationInteractionTests(unittest.TestCase):
                         elif operation == 'preset':
                             window.btn_crop_presets.click()
                             grid = window.crop_preset_panel.grid
-                            cell = grid.visualItemRect(grid.item(1))
+                            item = grid.item(window.crop_presets.sizes.index((1216, 832)))
+                            grid.scrollToItem(item)
+                            cell = grid.visualItemRect(item)
                             QtTest.QTest.mouseClick(grid.viewport(), QtCore.Qt.MouseButton.LeftButton,
                                                     pos=cell.center())
                             self.assertTrue(window._crop_state.snapshot.fixed_mode)
@@ -312,7 +318,7 @@ class ApproximationInteractionTests(unittest.TestCase):
             self.assertEqual(window._crop_state.snapshot.confirmed, window._crop_state.snapshot.draft)
 
     def test_no_candidate_no_registry_and_live_registry_changes(self):
-        with shown_window(image_size=(800, 600)) as (window, _):
+        with shown_window(image_size=(500, 500)) as (window, _):
             window.chk_constrain_crop_quick.setChecked(True)
             raw = CropBox.from_size(60, 60, 320, 240)
             self.select(window, raw)

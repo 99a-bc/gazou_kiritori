@@ -126,6 +126,7 @@ class CropPanelVisibilityTests(unittest.TestCase):
             bar = window.crop_sidebar.verticalScrollBar()
             before = bar.value()
             self.assertGreater(before, 0)
+            self.assertEqual(panel.grid.count(), 18)
 
             def wheel_over_list(delta):
                 viewport = panel.grid.viewport()
@@ -148,12 +149,21 @@ class CropPanelVisibilityTests(unittest.TestCase):
             )
             QtCore.QCoreApplication.sendEvent(panel, edge_event)
             self.assertTrue(edge_event.isAccepted())
+            grid_bar = panel.grid.verticalScrollBar()
+            self.assertEqual(grid_bar.value(), 0)
+            wheel_over_list(-120)
+            self.assertGreater(grid_bar.value(), 0)
+            self.assertEqual(bar.value(), before)
+            grid_bar.setValue(grid_bar.maximum())
+            for button in (panel.close_button, panel.add_button, panel.mode_button, panel.reset_button):
+                self.assertEqual(button.visibleRegion().boundingRect(), button.rect())
+
             for size in range(300, 330):
                 window.crop_presets.add((size, size))
             panel.close_panel()
             window.btn_crop_presets.click()
             QtTest.QTest.qWait(80)
-            grid_bar = panel.grid.verticalScrollBar()
+            panel.grid.scrollToTop()
             self.assertEqual(grid_bar.value(), 0)
             wheel_over_list(-120)
             self.assertGreater(grid_bar.value(), 0)
