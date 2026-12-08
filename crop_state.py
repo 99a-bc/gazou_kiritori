@@ -58,7 +58,7 @@ class CropState:
             self._publish(carry=snapshot.fixed)
 
     def start_fixed(self, box: CropBox) -> None:
-        self._publish(fixed_mode=True, fixed=box)
+        self.pin(box)
 
     def enable_fixed_mode(self) -> None:
         self._publish(fixed_mode=True)

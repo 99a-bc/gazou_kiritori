@@ -7,14 +7,100 @@ from unittest.mock import patch
 
 import gazou_kiritori as application
 from PIL import Image
-from PyQt6.QtCore import QPoint, QRect
+from PyQt6 import QtTest
+from PyQt6.QtCore import QPoint, QRect, Qt
 
 from crop_geometry import CropBox
+from crop_presets import DEFAULT_CROP_PRESETS
 from crop_state import CropState
+from tests.test_crop_preset_panel import shown_window
 from tests.helpers import get_qapplication, temporary_directory
 
 
 class CropStateTests(unittest.TestCase):
+    def test_preset_replaces_a_pinned_size_in_next_image_carry_with_or_without_constraint(self):
+        for constrain in (False, True):
+            with self.subTest(constrain=constrain), shown_window(image_size=(1600, 1450), another_image=True) as (window, root):
+                window.chk_constrain_crop_quick.setChecked(constrain)
+                window.label.drag_rect_img = QRect(200, 220, 900, 700)
+                window.pin_current_rect()
+                panel = window.crop_preset_panel
+                window.btn_crop_presets.click()
+                cell = panel.grid.visualItemRect(panel.grid.item(0))
+                QtTest.QTest.mouseClick(panel.grid.viewport(), Qt.MouseButton.LeftButton, pos=cell.center())
+                chosen = CropBox.from_size(544, 469, 512, 512)
+                self.assertEqual(window._crop_state.snapshot.fixed, chosen)
+                for image in ('second.png', 'photo.png'):
+                    window._prepare_preserve_for_nav()
+                    self.assertTrue(window.open_image_from_path(str(root / image), focus_in_browser=True))
+                    snapshot = window._crop_state.snapshot
+                    self.assertEqual(snapshot.fixed, chosen)
+                    self.assertEqual(snapshot.carry, chosen)
+                    self.assertEqual(snapshot.selection_for_save(), chosen)
+                    get_qapplication().processEvents()
+                window.overwrite_mode = False
+                ok, output = window.save_cropped(None)
+                self.assertTrue(ok, output)
+                with Image.open(output) as saved, window.image.crop(chosen.as_tuple()) as expected:
+                    self.assertEqual(saved.size, (512, 512))
+                    self.assertEqual(saved.tobytes(), expected.tobytes())
+                self.assertEqual(window.crop_presets.sizes, DEFAULT_CROP_PRESETS)
+
+    def test_fixed_fit_handles_smaller_equal_and_oversized_axes_independently(self):
+        bounds = CropBox.from_size(0, 0, 10, 8)
+        for width, height, low, high in (
+            (9, 9, (0, -1), (1, 0)), (11, 7, (-1, 0), (0, 1)),
+            (11, 9, (-1, -1), (0, 0)), (10, 8, (0, 0), (0, 0)),
+        ):
+            with self.subTest(size=(width, height)):
+                for start, aligned in (((-20, -20), low), ((20, 20), high)):
+                    original = CropBox.from_size(*start, width, height)
+                    self.assertEqual(
+                        original.fit_preserving_size(bounds), CropBox.from_size(*aligned, width, height),
+                    )
+
+    def test_fixed_bounds_toggle_rotation_and_navigation_keep_size_and_save_intersection(self):
+        get_qapplication()
+        with temporary_directory() as root:
+            with patch.object(application, "__file__", str(root / "gazou_kiritori.py")):
+                window = application.CropperApp()
+            try:
+                left, small, right = (root / name for name in ("a.png", "b.png", "c.png"))
+                for path, size in ((left, (16, 14)), (small, (12, 8)), (right, (20, 18))):
+                    with Image.new("RGB", size) as image:
+                        image.putdata([(x * 11, y * 13, x + y) for y in range(size[1]) for x in range(size[0])])
+                        image.save(path)
+                self.assertTrue(window.open_image_from_path(str(left)))
+                window._on_crop_size_inline_confirmed(10, 10)
+                window.chk_constrain_crop_quick.setChecked(True)
+                window._prepare_preserve_for_nav()
+                self.assertTrue(window.open_image_from_path(str(small), focus_in_browser=True))
+                state = window._crop_state
+                self.assertEqual(state.snapshot.fixed, CropBox.from_size(2, 0, 10, 10))
+                self.assertEqual(state.snapshot.carry, state.snapshot.fixed)
+
+                before = state.snapshot.fixed
+                window.chk_constrain_crop_quick.setChecked(False)
+                self.assertEqual(before, state.snapshot.fixed)
+                state.edit_box(CropBox.from_size(9, 4, 10, 10), fixed=True, confirm=True)
+                window.chk_constrain_crop_quick.setChecked(True)
+                self.assertEqual(before, state.snapshot.fixed)
+                window.on_flip_horizontal()
+                window.on_rotate_right_90()
+                self.assertEqual(state.snapshot.fixed, CropBox.from_size(-2, 0, 10, 10))
+                with window.image.crop((0, 0, 8, 10)) as expected:
+                    ok, path = window.save_cropped(None)
+                    self.assertTrue(ok, path)
+                    with Image.open(path) as output:
+                        self.assertEqual(output.size, (8, 10))
+                        self.assertEqual(output.tobytes(), expected.tobytes())
+
+                window._prepare_preserve_for_nav()
+                self.assertTrue(window.open_image_from_path(str(right), focus_in_browser=True))
+                self.assertEqual(state.snapshot.fixed, CropBox.from_size(0, 0, 10, 10))
+            finally:
+                window.close()
+
     def test_nudge_keeps_the_legacy_boundary_pixel_and_minimum_edge_spacing(self):
         initial = CropBox(2, 3, 6, 7)
         for side, delta, bounds, expected in (

@@ -34,7 +34,9 @@ from image_save import (
     SourceGeneration, batch_output_path, jpeg_compatible,
     save_encoded_image, write_single_crop,
 )
-from app_settings import StartupSettings
+from app_settings import AUTO_APPROXIMATE_CROP_KEY, StartupSettings, read_crop_presets, write_crop_presets
+from crop_approximation import approximate_crop
+from crop_preset_panel import CropPresetPanel
 from crop_geometry import CropBox, ViewTransform
 from crop_state import CropState
 from qt_crop_state import CropRectProjection, image_box, image_qrect
@@ -1880,6 +1882,52 @@ class SquareLabel(QtWidgets.QLabel):
         self._resize_lock = True
         QtCore.QTimer.singleShot(0, lambda: self._apply_fixed_height(h_target))
 
+class CropSidebarScrollArea(QtWidgets.QScrollArea):
+    """Keep the full-size preview and crop controls reachable on short screens."""
+
+    def __init__(self, content: QtWidgets.QWidget, preset_panel: CropPresetPanel):
+        super().__init__()
+        self._preset_panel = preset_panel
+        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._content_minimum_width = content.minimumSizeHint().width()
+        self.setMinimumWidth(self._content_minimum_width)
+        self._previous_maximum = 0
+        self.verticalScrollBar().rangeChanged.connect(self._fit_scrollbar)
+        self.verticalScrollBar().valueChanged.connect(self._keep_panel_in_view)
+        self.setWidget(content)
+        preset_panel.visibility_changed.connect(self._on_panel_visibility_changed)
+
+    def _on_panel_visibility_changed(self, visible: bool) -> None:
+        controls = self._preset_panel.parentWidget()
+        self.setMinimumHeight(controls.minimumSizeHint().height() if visible else 0)
+        bar = self.verticalScrollBar()
+        bar.setEnabled(not visible)
+        if visible:
+            bar.setValue(bar.maximum())
+
+    def _keep_panel_in_view(self, value: int) -> None:
+        bar = self.verticalScrollBar()
+        if self._preset_panel.isVisible() and value != bar.maximum():
+            bar.setValue(bar.maximum())
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        if self._preset_panel.isVisible():
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def _fit_scrollbar(self, _minimum: int, maximum: int) -> None:
+        bar = self.verticalScrollBar()
+        gutter = bar.sizeHint().width() if maximum else 0
+        self.setMinimumWidth(self._content_minimum_width + gutter)
+        was_at_bottom = bar.value() >= self._previous_maximum
+        self._previous_maximum = maximum
+        if was_at_bottom or self._preset_panel.isVisible():
+            bar.setValue(maximum)
+
+
 class SuccessLabel(QtWidgets.QLabel):
     def __init__(self, parent=None):
         super().__init__(
@@ -2035,7 +2083,7 @@ class ColorChipButton(QtWidgets.QToolButton):
 class ActionPanel(QtWidgets.QWidget):
     def __init__(self, parent=None, pos=QtCore.QPoint(0, 0),
                  on_save=None, on_pin=None, on_cancel=None, on_adjust=None,
-                 is_fixed: bool = False):
+                 is_fixed: bool = False, on_approximate=None):
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowFlags(QtCore.Qt.WindowType.FramelessWindowHint)
@@ -2055,11 +2103,13 @@ class ActionPanel(QtWidgets.QWidget):
         btn_pin    = QtWidgets.QPushButton()  # ← テキストは後で決める
         btn_adjust = QtWidgets.QPushButton("調整")
         btn_cancel = QtWidgets.QPushButton("取消")
+        self.btn_approximate = QtWidgets.QPushButton("近似値 (D)")
+        self.btn_approximate.setEnabled(False)
 
         # フォント
         font = btn_save.font()
         font.setPointSize(11)
-        for b in (btn_save, btn_pin, btn_adjust, btn_cancel):
+        for b in (btn_save, btn_pin, btn_adjust, btn_cancel, self.btn_approximate):
             b.setFont(font)
             b.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
             # ★ 矢印キー操作のために、ボタンがフォーカスを奪わないようにする
@@ -2084,6 +2134,12 @@ class ActionPanel(QtWidgets.QWidget):
             QPushButton {background: #e0e0e0; color: #333; font-weight: bold; border-radius: 6px; padding: 4px 16px;}
             QPushButton:hover {background: #bdbdbd;}
         """)
+        self.btn_approximate.setStyleSheet("""
+            QPushButton { background:#23436e; color:white; border:2px solid #659aff;
+                          border-radius:6px; font-weight:bold; }
+            QPushButton:hover { background:#345b8a; }
+            QPushButton:disabled { background:#303030; color:#888; border-color:#555; }
+        """)
 
         # ルートは縦。上に nudge ホスト、下に 2x2 ボタン
         root = QtWidgets.QVBoxLayout(self)
@@ -2100,6 +2156,7 @@ class ActionPanel(QtWidgets.QWidget):
         grid.addWidget(btn_pin,    0, 1)
         grid.addWidget(btn_adjust, 1, 0)
         grid.addWidget(btn_cancel, 1, 1)
+        grid.addWidget(self.btn_approximate, 2, 0, 1, 2)
 
         root.addLayout(grid, 0)
 
@@ -2114,6 +2171,7 @@ class ActionPanel(QtWidgets.QWidget):
         for b in buttons:
             b.setFixedHeight(ref_h)
             b.setMinimumWidth(ref_w)
+        self.btn_approximate.setFixedHeight(ref_h)
 
         # --- ショートカット/シグナル ---
         if on_save:   btn_save.clicked.connect(on_save)
@@ -2143,6 +2201,14 @@ class ActionPanel(QtWidgets.QWidget):
         if on_cancel:
             self.sc_cancel.activated.connect(on_cancel)
 
+        self.sc_approximate = QShortcut(QKeySequence("D"), self)
+        self.sc_approximate.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        self.sc_approximate.setAutoRepeat(False)
+        self.sc_approximate.setEnabled(False)
+        if on_approximate:
+            self.btn_approximate.clicked.connect(on_approximate)
+            self.sc_approximate.activated.connect(on_approximate)
+
         # 参照保持
         self.btn_save   = btn_save
         self.btn_pin    = btn_pin
@@ -2171,6 +2237,10 @@ class ActionPanel(QtWidgets.QWidget):
         b = getattr(self, "btn_adjust", None)
         if b is not None:
             b.setText("戻る  (A)" if on else "調整 (A)")
+
+    def enable_approximation(self, enabled: bool) -> None:
+        self.btn_approximate.setEnabled(enabled)
+        self.sc_approximate.setEnabled(enabled)
 
     def enable_adjust(self, enabled: bool) -> None:
         ok = bool(enabled)
@@ -2870,6 +2940,7 @@ class SaveDestinationDialog(QtWidgets.QDialog):
 
 class CropLabel(QtWidgets.QLabel):
     selectionMade = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
+    freeDragFinished = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
     fixedSelectionMade = QtCore.pyqtSignal(QtCore.QRect, QtCore.QPoint)
     movedRect = QtCore.pyqtSignal(QtCore.QRect)
     adjustmentFinished = QtCore.pyqtSignal(QtCore.QRect, bool)
@@ -3438,11 +3509,8 @@ class CropLabel(QtWidgets.QLabel):
             nx, ny = ix - dx, iy - dy
 
             new_rect = QtCore.QRect(nx, ny, w, h)
-            clipped = False
             if self._constrain_enabled():
-                new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
-                if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-                    self.mainwin.show_crop_clip_notice()
+                new_rect = self._fit_fixed_rect(new_rect)
 
             self._crop_state.edit_box(image_box(new_rect), fixed=True, confirm=True)
 
@@ -3500,13 +3568,12 @@ class CropLabel(QtWidgets.QLabel):
                     new_rect.setHeight(1)
 
                 if self._constrain_enabled():
-                    new_rect = self._clamp_aspect_resize_rect(
-                        QtCore.QPoint(ax, ay),
-                        x2,
-                        y2,
-                        clamp_handle,
-                        ratio,
-                    )
+                    if self.fixed_crop_mode:
+                        new_rect = self._fit_fixed_rect(new_rect)
+                    else:
+                        new_rect = self._clamp_aspect_resize_rect(
+                            QtCore.QPoint(ax, ay), x2, y2, clamp_handle, ratio,
+                        )
 
                 if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
                     self._crop_state.edit_box(image_box(new_rect), fixed=True)
@@ -3555,7 +3622,10 @@ class CropLabel(QtWidgets.QLabel):
             )
 
             if self._constrain_enabled():
-                new_rect = self._clamp_edge_resize_rect(new_rect, clamp_handle)
+                if self.fixed_crop_mode:
+                    new_rect = self._fit_fixed_rect(new_rect)
+                else:
+                    new_rect = self._clamp_edge_resize_rect(new_rect, clamp_handle)
             if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
                 self._crop_state.edit_box(image_box(new_rect), fixed=True)
                 x1, y1 = self.image_to_label_coords(new_rect.left(),  new_rect.top())
@@ -3608,11 +3678,8 @@ class CropLabel(QtWidgets.QLabel):
                 img_left, img_top = self.label_to_image_coords(new_topleft.x(), new_topleft.y())
                 crop_w, crop_h = self.fixed_crop_size
                 new_rect = QtCore.QRect(img_left, img_top, crop_w, crop_h)
-                clipped = False
                 if self._constrain_enabled():
-                    new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
-                    if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-                        self.mainwin.show_crop_clip_notice()
+                    new_rect = self._fit_fixed_rect(new_rect)
                 self._crop_state.edit_box(image_box(new_rect), fixed=True)
                 self.update()
                 x1, y1 = self.image_to_label_coords(self.fixed_crop_rect_img.left(),  self.fixed_crop_rect_img.top())
@@ -3961,7 +4028,10 @@ class CropLabel(QtWidgets.QLabel):
                 x1, y1 = self.image_to_label_coords(gx1, gy1)
                 x2, y2 = self.image_to_label_coords(gx2, gy2)
                 rect = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2-x1), abs(y2-y1))
-                self.selectionMade.emit(rect, pt)
+                if event.button() == QtCore.Qt.MouseButton.LeftButton:
+                    self.freeDragFinished.emit(rect, pt)
+                else:
+                    self.selectionMade.emit(rect, pt)
             self._drag_start_img = None
             self.update()
 
@@ -4140,6 +4210,12 @@ class CropLabel(QtWidgets.QLabel):
 
         box, clipped = image_box(rect).fitted_inside(image_box(bounds))
         return image_qrect(box), clipped
+
+    def _fit_fixed_rect(self, rect: QtCore.QRect) -> QtCore.QRect:
+        bounds = self._crop_image_bounds()
+        if bounds is None:
+            return QtCore.QRect(rect)
+        return image_qrect(image_box(rect).fit_preserving_size(image_box(bounds)))
 
     def _effective_resize_handle_from_cross(
         self,
@@ -4417,12 +4493,9 @@ class CropLabel(QtWidgets.QLabel):
         top  = (img_h - crop_h) // 2
         
         new_rect = QtCore.QRect(left, top, crop_w, crop_h)
-        clipped = False
         if self._constrain_enabled():
-            new_rect, clipped = self._adjust_existing_rect_into_image(new_rect)
+            new_rect = self._fit_fixed_rect(new_rect)
         self._crop_state.start_fixed(image_box(new_rect))
-        if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-            self.mainwin.show_crop_clip_notice()
         try:
             self.fixed_crop_size = (int(self.fixed_crop_rect_img.width()), int(self.fixed_crop_rect_img.height()))
         except Exception:
@@ -4559,9 +4632,7 @@ class CropLabel(QtWidgets.QLabel):
             elif key == QtCore.Qt.Key.Key_Down:  rect.moveTop (rect.top()  + step);  moved = True
             if moved:
                 if self._constrain_enabled():
-                    rect, clipped = self._adjust_existing_rect_into_image(rect)
-                    if clipped and hasattr(self.mainwin, "show_crop_clip_notice"):
-                        self.mainwin.show_crop_clip_notice()
+                    rect = self._fit_fixed_rect(rect)
                 is_fixed = True
 
         # --- 通常ドラッグ矩形：画像座標で平行移動 ---
@@ -5597,6 +5668,8 @@ class CropperApp(QtWidgets.QMainWindow):
 
         self.settings = QtCore.QSettings(ini_path, QtCore.QSettings.Format.IniFormat)
         initial = StartupSettings.read(self.settings)
+        self.crop_presets = read_crop_presets(self.settings)
+        self.auto_approximate_crop = initial.auto_approximate_crop
         self.overwrite_mode = initial.overwrite_mode
 
         self.show_save_dialog_on_load = initial.show_save_dialog_on_load
@@ -6202,9 +6275,13 @@ class CropperApp(QtWidgets.QMainWindow):
         wrap.addWidget(save_groups_wrap, 0, QtCore.Qt.AlignmentFlag.AlignTop)
 
         # --- 画像外禁止 ---
+        constrain_tip = (
+            "自由矩形は画像内に制限します。固定矩形は寸法を維持し、軸ごとに画像内に収まる位置か、"
+            "画像全体を覆う位置に制限します。"
+        )
         self.chk_constrain_crop_quick = ToggleSwitch(width=40, height=18)
         self.chk_constrain_crop_quick.setChecked(bool(getattr(self, "constrain_crop_to_image", False)))
-        self.chk_constrain_crop_quick.setToolTip("通常矩形・固定矩形が画像内に収まるよう補正します")
+        self.chk_constrain_crop_quick.setToolTip(constrain_tip)
         self.chk_constrain_crop_quick.toggled.connect(self._on_constrain_crop_toggled)
 
         constrain_wrap = QtWidgets.QWidget()
@@ -6220,10 +6297,22 @@ class CropperApp(QtWidgets.QMainWindow):
         constrain_title = QtWidgets.QLabel("画像外禁止")
         constrain_title.setStyleSheet("color:#ffffff; background:transparent; border:none;")
         constrain_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
-        constrain_title.setToolTip("通常矩形・固定矩形が画像内に収まるよう補正します")
+        constrain_title.setToolTip(constrain_tip)
 
         constrain_lay.addWidget(constrain_title, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
         constrain_lay.addWidget(self.chk_constrain_crop_quick, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
+
+        self.approximation_mode_label = QtWidgets.QLabel("近似値モード")
+        self.approximation_mode_label.setStyleSheet(
+            "QLabel {color:white; background:transparent;} QLabel:disabled {color:#888;}"
+        )
+        self.chk_approximate_crop = ToggleSwitch(width=40, height=18)
+        self.chk_approximate_crop.setAccessibleName("近似値モード")
+        self.chk_approximate_crop.setToolTip("新しい自由矩形のドラッグを終えたときに、登録サイズへ近似します")
+        self.chk_approximate_crop.setChecked(self.auto_approximate_crop)
+        self.chk_approximate_crop.toggled.connect(self._on_auto_approximation_toggled)
+        constrain_lay.addWidget(self.approximation_mode_label, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
+        constrain_lay.addWidget(self.chk_approximate_crop, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
 
         # ★ ここで「左へ寄せる量」を調整
         wrap.addSpacing(9)
@@ -6388,6 +6477,17 @@ class CropperApp(QtWidgets.QMainWindow):
             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignBottom
         )
 
+        self.btn_crop_presets = QtWidgets.QPushButton("固定\nサイズ")
+        self.btn_crop_presets.setAccessibleName("固定サイズ")
+        self.btn_crop_presets.setFixedSize(self.btn_bg_remove.size())
+        self.btn_crop_presets.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_crop_presets.setStyleSheet("""
+            QPushButton { background:#2b2b2b; color:#e0e0e0; border:2px solid #659aff;
+                          border-radius:10px; padding:0px; font-size:11pt; }
+            QPushButton:hover, QPushButton:focus { background:#35475f; border-color:#a2c4ff; }
+            QPushButton:pressed { background:#232e40; }
+        """)
+        flip_row.addWidget(self.btn_crop_presets, 0, QtCore.Qt.AlignmentFlag.AlignBottom)
         flip_row.addStretch(1)
         self.sub_panel_layout.addLayout(flip_row)
 
@@ -6440,29 +6540,34 @@ class CropperApp(QtWidgets.QMainWindow):
         #起動直後だけラベル自体も 384 上限にしておく
         self.preview_label.setMaximumSize(384, 384)
 
-        if hasattr(self, "sub_panel"):
-            self.sub_panel.setMaximumWidth(384 + 14*2)
-        if hasattr(self, "color_row_widget"):
-            self.color_row_widget.setMaximumWidth(384 + 14*2)
-
         self.preview_area.setStyleSheet("border: 2px solid #4b94d9; border-radius: 14px; background: #222;")
         self.preview_label.setStyleSheet("background: transparent; border: none; border-radius: 0px;")
 
-        preview_column = QtWidgets.QVBoxLayout()
+        preview_column_body = QtWidgets.QWidget()
+        preview_column = QtWidgets.QVBoxLayout(preview_column_body)
         preview_column.setContentsMargins(0, 0, 0, 0)
         preview_column.setSpacing(8)
 
         preview_column.addWidget(self.preview_area)
 
-        if hasattr(self, "color_row_widget"):
-            preview_column.addWidget(
-                self.color_row_widget, 0,
-                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop
-            )
-        
-        preview_column.addWidget(self.sub_panel, 1)
+        self.crop_controls = QtWidgets.QWidget()
+        controls_layout = QtWidgets.QVBoxLayout(self.crop_controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(preview_column.spacing())
+        controls_layout.addWidget(
+            self.color_row_widget, 0,
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop,
+        )
+        controls_layout.addWidget(self.sub_panel, 1)
+        preview_column.addWidget(self.crop_controls, 1)
+        self.crop_preset_panel = CropPresetPanel(self.crop_controls, self.crop_presets, self._apply_fixed_size)
+        self.crop_preset_panel.applied.connect(lambda: self.label.setFocus())
+        self.crop_preset_panel.changed.connect(lambda: write_crop_presets(self.settings, self.crop_presets))
+        self.crop_preset_panel.changed.connect(self._update_approximation_controls)
+        self.btn_crop_presets.clicked.connect(lambda: self.crop_preset_panel.open_panel(self.image is not None))
 
-        main_layout.addLayout(preview_column, stretch=0)
+        self.crop_sidebar = CropSidebarScrollArea(preview_column_body, self.crop_preset_panel)
+        main_layout.addWidget(self.crop_sidebar)
 
         self._qimage_src_pil = None       # メイン表示用のPillow画像を保持
         self._qimage_main = None          # 変換後QImage（必要なら保持）
@@ -6746,8 +6851,6 @@ class CropperApp(QtWidgets.QMainWindow):
             lambda _pos: self._jump_sibling_folder(+1, require_images=False)
         )
        
-        self._custom_edit_in_toggle = False
-
         menubar = self.menuBar()
         file_menu = menubar.addMenu("ファイル")
         #self._install_bg_model_menu(menubar)
@@ -6757,51 +6860,11 @@ class CropperApp(QtWidgets.QMainWindow):
         save_folder_select = file_menu.addAction("保存先フォルダを設定")
         save_folder_select.triggered.connect(self.set_save_folder)
 
-        # 固定切り出しメニュー
-        crop_menu = menubar.addMenu("固定切り出し")
-        self.crop_action_group = QActionGroup(self)
-        self.crop_action_group.setExclusive(True)
-        self.crop_actions = {}
-        fixed_sizes = [
-            ("1024 × 1024", (1024, 1024)),
-            ("1216 × 832", (1216, 832)),
-            ("832 × 1216", (832, 1216)),
-            ("1536 × 1536", (1536, 1536)),
-            ("1536 × 1024", (1536, 1024)),
-            ("1024 × 1536", (1024, 1536)),
-        ]
-        for label, size in fixed_sizes:
-            act = QAction(label, self, checkable=True)
-            act.triggered.connect(lambda checked, s=size: self.fixed_crop_triggered(s))
-            crop_menu.addAction(act)
-            self.crop_action_group.addAction(act)
-            self.crop_actions[size] = act
-
-        # カスタムサイズ：ON/OFFトグル（チェック付き／ダイアログ出さない）
-        self.custom_toggle_action = QAction("カスタムサイズを使う", self, checkable=True)
-        self.custom_toggle_action.setChecked(False)
-        self.custom_toggle_action.toggled.connect(self.on_custom_toggle)
-
-        # カスタムサイズ：編集ダイアログ（チェックなし／サイズ入力だけ）
-        self.custom_edit_action = QAction("カスタムサイズを編集...", self)
-        self.custom_edit_action.triggered.connect(self.on_custom_edit)
-
-        # 互換性のため、古い変数名も指しておく（他所で self.custom_action を参照していても壊れない）
-        self.custom_action = self.custom_toggle_action
-
-        # メニューに追加（元の custom_action 1個の代わりに2個）
-        # menu.addAction(self.custom_action) ← これは削除して、
-        crop_menu.addAction(self.custom_toggle_action)
-        crop_menu.addAction(self.custom_edit_action)
-
-        # 現在のカスタムサイズを保持（未設定なら None）
-        self.custom_size = getattr(self, "custom_size", None)  # 既にあれば引き継ぐ
-        self.update_custom_edit_action_text()
-
         self.label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.label.setFocus() 
         self.label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.label.selectionMade.connect(self.on_crop)
+        self.label.freeDragFinished.connect(lambda rect, pos: self.on_crop(rect, pos, new_drag=True))
         self.label.fixedSelectionMade.connect(self.on_fixed_crop_move)
         self.label.movedRect.connect(self.on_crop_rect_moved)
         self.label.adjustmentFinished.connect(self._on_label_adjustment_finished)
@@ -6964,12 +7027,13 @@ class CropperApp(QtWidgets.QMainWindow):
                         except Exception:
                             pass
 
+            self._update_approximation_controls()
             self.label.update()
-
-        # 片方がチェック済みなら何もしない（切替中
 
         self.act_multiple_32.toggled.connect(lambda checked: _pick_multiple(32, checked))
         self.act_multiple_64.toggled.connect(lambda checked: _pick_multiple(64, checked))
+        QtWidgets.QApplication.instance().focusChanged.connect(self._update_approximation_controls)
+        self._update_approximation_controls()
 
         # --- ズーム倍率表示ラベルをCropLabel上に追加 ---
         self.zoom_label = ZoomLabel(self.label)
@@ -7111,7 +7175,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self._preview_timer.setInterval(16)  # 約30fps（16にすれば約60fps）
         self._preview_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self._preview_timer.timeout.connect(self._preview_now)
-        self._pending_preview_rect = None  # 直近のプレビュー矩形
+        self._pending_preview = None
         
         # --- 無誤差プレビュー用のベースと倍率 ---
         self._preview_base_pixmap = None
@@ -7989,11 +8053,6 @@ class CropperApp(QtWidgets.QMainWindow):
             dirs.sort()
         return dirs[0] if dirs else None
 
-    def _make_fixed_crop_handler(self, size_tuple):
-        def handler(checked):
-            self.fixed_crop_triggered(size_tuple)
-        return handler
-     
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
@@ -8135,8 +8194,10 @@ class CropperApp(QtWidgets.QMainWindow):
             # ★ 復元時も、現在画像サイズに対して制限モード補正を必ず通す
             try:
                 if bool(getattr(self, "constrain_crop_to_image", False)):
-                    # 復元済み矩形は fixed / 通常ともに「既存サイズを持つ矩形」として扱う
-                    new_rect, clipped = self.label._adjust_existing_rect_into_image(rect_img)
+                    if is_fixed:
+                        new_rect = self.label._fit_fixed_rect(rect_img)
+                    else:
+                        new_rect, clipped = self.label._adjust_existing_rect_into_image(rect_img)
 
                     if new_rect is not None and not new_rect.isNull():
                         rect_img = QtCore.QRect(new_rect)
@@ -8208,16 +8269,6 @@ class CropperApp(QtWidgets.QMainWindow):
                     self.update_crop_size_label(preview_rect_img, img_space=True)
             except Exception:
                 pass
-            try:
-                if hasattr(self, "safe_update_preview"):
-                    QtCore.QTimer.singleShot(
-                        0,
-                        lambda r=QtCore.QRect(preview_rect_img): self.safe_update_preview(r)
-                    )
-                elif hasattr(self, "_schedule_preview"):
-                    self._schedule_preview(preview_rect_img)
-            except Exception:
-                pass
 
             # 調整モード
             try:
@@ -8234,6 +8285,9 @@ class CropperApp(QtWidgets.QMainWindow):
                     self.ensure_nudge_visibility()
             except Exception:
                 pass
+
+            # restore_selection で固定枠と持ち越し位置を確定し、UI 復元後の状態で予約する。
+            self._schedule_preview(preview_rect_img)
 
         # ------- 小ヘルパ：_restore_adjust_state か、だめなら手動で -------
         def _try_restore(preserve_dict, *, fallback_rect_img=None, fallback_fixed=False):
@@ -8373,18 +8427,6 @@ class CropperApp(QtWidgets.QMainWindow):
 
             if isinstance(preserve, dict):
                 _try_restore(preserve, fallback_rect_img=prev_rect_img, fallback_fixed=prev_fixed)
-
-                # ★修正：base は「復元前の矩形」ではなく「復元後に実際に採用された矩形」で更新する
-                try:
-                    cur_fixed = getattr(self.label, "fixed_crop_rect_img", None)
-                    if getattr(self.label, "fixed_crop_mode", False) and cur_fixed is not None and not cur_fixed.isNull():
-                        self._crop_state.remember_fixed()
-                        log_debug(
-                            "[open/light] restored fixed rect base =",
-                            tuple(self.label.fixed_crop_rect_img_base.getRect())
-                        )
-                except Exception as e:
-                    log_debug("[open/light] restore fixed rect base error:", repr(e))
 
                 # ★ 保存直後 reopen 用の rich preserve は、次の1回のナビにも残す
                 try:
@@ -9571,14 +9613,8 @@ class CropperApp(QtWidgets.QMainWindow):
         if hasattr(self, "info_banner"):
             self.info_banner.set_content(icon, info_text)
 
-        # 固定枠でない時だけリセット（プリセット✔やカスタムはクリア）
         if not (self.label.fixed_crop_mode and self.label.fixed_crop_size):
             self.label.clear_fixed_crop()
-            if hasattr(self, "crop_actions"):
-                for act in self.crop_actions.values():
-                    act.setChecked(False)
-            if hasattr(self, "custom_action") and self.custom_action.isChecked():
-                self.custom_action.setChecked(False)
 
         prev_zoom = float(getattr(self, "zoom_scale", 1.0) or 1.0)
 
@@ -12038,12 +12074,6 @@ class CropperApp(QtWidgets.QMainWindow):
                 self.preview_label.setMaximumSize(QtWidgets.QWIDGETSIZE_MAX, QtWidgets.QWIDGETSIZE_MAX)
                 self._preview_initial_cap = False
 
-        # ← サブパネル／カラーパレット行のキャップも解除
-        if hasattr(self, "sub_panel"):
-            self.sub_panel.setMaximumWidth(QtWidgets.QWIDGETSIZE_MAX)
-        if hasattr(self, "color_row_widget"):
-            self.color_row_widget.setMaximumWidth(QtWidgets.QWIDGETSIZE_MAX)
-
         self.show_image()
         self._sync_fixed_ui_after_image_change()
         self.update_progress_alignment()
@@ -12084,6 +12114,10 @@ class CropperApp(QtWidgets.QMainWindow):
         self.update_crop_size_label(None)
 
     def _track_translated_crop(self, label_rect: QtCore.QRect, is_fixed: bool, *, dragging=False):
+        self._sync_crop_projection(label_rect, is_fixed, dragging=dragging)
+        QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
+
+    def _sync_crop_projection(self, label_rect: QtCore.QRect, is_fixed: bool, *, dragging=False):
         self._crop_rect = QtCore.QRect(label_rect)
         panel = self._action_panel
         if panel and panel.isVisible() and (dragging or not self._action_panel_detached):
@@ -12104,7 +12138,6 @@ class CropperApp(QtWidgets.QMainWindow):
             self.update_crop_size_label(self._crop_rect_img, img_space=True)
         except Exception:
             pass
-        QtCore.QTimer.singleShot(0, lambda: self.safe_update_preview(self._crop_rect_img))
 
     def _on_label_adjustment_finished(self, label_rect: QtCore.QRect, is_fixed: bool) -> None:
         self.update_crop_size_label(self._crop_rect_img, img_space=True)
@@ -12125,41 +12158,71 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
-    def on_crop(self, rect, mouse_pos):
-        # ★ 新しい通常矩形が確定したので、パネル追従フラグを必ずリセット
-        #    （Nudge が出ている/いない、ActionPanel だけ、に関係なく復活させる）
+    def _on_auto_approximation_toggled(self, checked: bool) -> None:
+        self.auto_approximate_crop = checked
+        self.settings.setValue(AUTO_APPROXIMATE_CROP_KEY, checked)
+
+    def _approximation_available(self) -> bool:
+        return not self.multiple_lock_enabled and bool(self.crop_presets.sizes)
+
+    def _approximation_input(self) -> CropBox | None:
+        snapshot = self._crop_state.snapshot
+        box = snapshot.draft if snapshot.draft is not None else snapshot.confirmed
+        focus = QtWidgets.QApplication.focusWidget()
+        if (
+            self._approximation_available() and self.image is not None and not snapshot.fixed_mode
+            and box is not None and box.right > box.left and box.bottom > box.top
+            and not self._crop_size_editing and not self.crop_preset_panel.isVisible()
+            and QtWidgets.QApplication.activeModalWidget() is None
+            and not isinstance(focus, (QtWidgets.QLineEdit, QtWidgets.QTextEdit,
+                                       QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox))
+        ):
+            return box
+        return None
+
+    def _update_approximation_controls(self) -> None:
+        available = self._approximation_available()
+        self.chk_approximate_crop.setEnabled(available)
+        self.approximation_mode_label.setEnabled(available)
+        panel = getattr(self, "_action_panel", None)
+        if panel is not None:
+            panel.enable_approximation(self._approximation_input() is not None)
+
+    def _apply_crop_approximation(self) -> bool:
+        source = self._approximation_input()
+        if source is None:
+            return False
+        result = approximate_crop(
+            source, self.image.size, self.constrain_crop_to_image, self.crop_presets.sizes,
+        )
+        if result is None:
+            return False
+        self._crop_state.edit_box(result, confirm=True)
+        self._sync_crop_projection(self.label._drag_rect_labelcoords(), False)
+        self._schedule_preview(self._crop_rect_img)
+        self.label.update()
+        return True
+
+    def on_crop(self, rect, mouse_pos, *, new_drag: bool = False):
+        # 確定した自由矩形にパネルを追従させる。
         self._action_panel_detached = False
         self._nudge_detached = False
-
-        # rect はラベル座標（UI 用）。表示位置用に保持
         self._crop_rect = rect
-        self.show_action_panel(rect, mouse_pos)
-        
-        # rect はラベル座標（UI 用）。表示位置用に保持
-        self._crop_rect = rect
-        self.show_action_panel(rect, mouse_pos)
 
-        # ★ ここが重要：画像座標は round-trip せず drag_rect_img をそのまま使う
-        img_rect = getattr(self.label, "drag_rect_img", None)
-        if img_rect is not None:
-            self._crop_state.confirm_selection(image_box(img_rect))
-            if bool(getattr(self, "constrain_crop_to_image", False)):
-                try:
-                    self._apply_current_crop_constrain(notify=False)
-                except Exception:
-                    pass
-        else:
-            # フォールバック（念のため）
+        box = self._crop_state.snapshot.draft
+        if box is None:
             gx1, gy1 = self.label.label_to_image_coords(rect.left(), rect.top())
             gx2, gy2 = self.label.label_to_image_coords(rect.left() + rect.width(),
                                                         rect.top() + rect.height())
-            self._crop_state.confirm_selection(
-                CropBox.from_size(min(gx1, gx2), min(gy1, gy2), abs(gx2 - gx1), abs(gy2 - gy1))
-            )
+            box = CropBox.from_size(min(gx1, gx2), min(gy1, gy2), abs(gx2 - gx1), abs(gy2 - gy1))
+        self._crop_state.confirm_selection(box)
 
-        # 以降は“画像座標”の矩形で統一して使う
-        self.update_crop_size_label(self._crop_rect_img, img_space=True)
-        self._schedule_preview(self._crop_rect_img)
+        applied = new_drag and self.auto_approximate_crop and self._apply_crop_approximation()
+        if not applied:
+            self._apply_current_crop_constrain(notify=False)
+            self.update_crop_size_label(self._crop_rect_img, img_space=True)
+            self._schedule_preview(self._crop_rect_img)
+        self.show_action_panel(self._crop_rect or rect, mouse_pos)
 
     def on_fixed_crop_move(self, rect, mouse_pos):
         # ★ 固定矩形をマウスで動かしているので、追従フラグを復活させる
@@ -12222,6 +12285,7 @@ class CropperApp(QtWidgets.QMainWindow):
             on_adjust=self.on_click_adjust,
             on_cancel=self.on_action_cancel,
             is_fixed=is_fixed,
+            on_approximate=self._apply_crop_approximation,
         )
 
         # 解像度インライン編集中は ActionPanel 側の Esc を無効化
@@ -12232,6 +12296,7 @@ class CropperApp(QtWidgets.QMainWindow):
         # 32/64pxモードのときは調整ボタンを無効化
         is_multi = bool(getattr(self, "multiple_lock_enabled", False))
         self._action_panel.enable_adjust(not is_multi)
+        self._update_approximation_controls()
 
         # 調整モード表示に同期
         self._action_panel.set_adjusting(bool(getattr(self.label, "adjust_mode", False)))
@@ -12571,10 +12636,14 @@ class CropperApp(QtWidgets.QMainWindow):
         constrain = bool(getattr(self, "constrain_crop_to_image", False))
         image = getattr(self, "image", None)
         bounds = image.size if constrain and image is not None else None
-        result = image_box(r).nudge_edge(side, delta_px, bounds)
+        result = image_box(r).nudge_edge(side, delta_px, None if fixed else bounds)
         if result is None:
             return 0
         box, old_edge, new_edge = result
+        if fixed and bounds is not None:
+            box = box.fit_preserving_size(CropBox.from_size(0, 0, *bounds))
+            new_edge = {"top": box.top, "bottom": box.bottom - 1,
+                        "left": box.left, "right": box.right - 1}[side]
         applied_for_counter = new_edge - old_edge
         new_rect = image_qrect(box)
 
@@ -12670,6 +12739,11 @@ class CropperApp(QtWidgets.QMainWindow):
 
         # クランプ
         x = max(ml, min(x_desired, lw - pw - mr))
+        screen = self.label.screen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            mt = max(mt, self.label.mapFromGlobal(available.topLeft()).y())
+            lh = min(lh, self.label.mapFromGlobal(available.bottomLeft()).y() + 1)
         y = max(mt, min(y_desired, lh - ph - mb))
 
         # ★右端クランプが発動していたら、右余白だけ“寄せ切り”で上書き（固定/ドラッグ共通）
@@ -13550,22 +13624,6 @@ class CropperApp(QtWidgets.QMainWindow):
         self._crop_state.pin(image_box(img_rect))
         self.label.fixed_crop_size = (w, h)
 
-        # --- 固定化サイズをカスタムサイズに同期し、トグルONにする ---
-        self.custom_size = (w, h)
-        if hasattr(self, "update_custom_edit_action_text"):
-            self.update_custom_edit_action_text()
-
-        # トグルON（ハンドラは走らせない：既に固定枠は作ってあるため）
-        if hasattr(self, "custom_toggle_action"):
-            blocker = QtCore.QSignalBlocker(self.custom_toggle_action)
-            self.custom_toggle_action.setChecked(True)
-            del blocker
-
-        # プリセット側の✔は外して整合性を保つ
-        if hasattr(self, "crop_actions"):
-            for act in self.crop_actions.values():
-                act.setChecked(False)
-
         # 3) UI用（ラベル座標矩形）を作ってプレビュー等を更新
         x1, y1 = self.label.image_to_label_coords(img_rect.left(), img_rect.top())
         x2, y2 = self.label.image_to_label_coords(img_rect.left() + img_rect.width(),
@@ -13638,12 +13696,7 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 pass
             
-            # --- メニュー「カスタムサイズを使う」を UIだけ OFF（INIは触らない） ---
-            act = getattr(self, "custom_toggle_action", None)
-            if act and act.isChecked():
-                with QSignalBlocker(act):   # シグナルループ防止
-                    act.setChecked(False)
-            
+
     def _hide_action_panel(self):
         """通常選択が消えた/左ドラッグを始めた等で、アクションパネルを隠す。
         固定枠モード中は選択は残すので何もしない。
@@ -13679,170 +13732,6 @@ class CropperApp(QtWidgets.QMainWindow):
     def toggle_adjust_mode(self):
         self.set_adjust_mode(not bool(getattr(self, "_adjust_mode", False)))
 
-    def update_custom_edit_action_text(self):
-        """編集メニューのラベルに現在のカスタムサイズを表示（例: '... (1024×768)' ）"""
-        if hasattr(self, "custom_edit_action"):
-            if self.custom_size and all(isinstance(v, int) and v > 0 for v in self.custom_size):
-                w, h = self.custom_size
-                self.custom_edit_action.setText(f"カスタムサイズを編集... ({w}×{h})")
-            else:
-                self.custom_edit_action.setText("カスタムサイズを編集...")
-
-    def _unset_fixed_crop_ui(self):
-        # プリセット（QActionGroup）を全解除
-        try:
-            excl = self.crop_action_group.isExclusive()
-            self.crop_action_group.setExclusive(False)
-            for act in self.crop_action_group.actions():
-                act.setChecked(False)
-            self.crop_action_group.setExclusive(excl)
-        except Exception:
-            pass
-        # カスタムサイズのトグルもOFF
-        try:
-            self.custom_toggle_action.setChecked(False)
-        except Exception:
-            pass
-
-    def on_custom_toggle(self, checked: bool):
-        if checked:
-            if not self.custom_size:
-                # まだサイズなし → 編集ダイアログへ。適用は on_custom_edit 側で行う
-                self._custom_edit_in_toggle = True
-                self.on_custom_edit()
-                self._custom_edit_in_toggle = False
-
-                if not self.custom_size:
-                    # 入力されなかった → ON を取り消す
-                    blocker = QtCore.QSignalBlocker(self.custom_toggle_action)
-                    self.custom_toggle_action.setChecked(False)
-                    del blocker
-                    return
-
-                # 入力があった場合は on_custom_edit が適用まで実施済み
-                return
-
-            # 既にサイズあり → ここで適用
-            if hasattr(self, "crop_actions"):
-                for act in self.crop_actions.values():
-                    act.setChecked(False)
-            self.fixed_crop_triggered(self.custom_size, True)
-        else:
-            # OFF：固定枠解除＆パネルを隠す
-            if hasattr(self.label, "clear_fixed_crop"):
-                self.label.clear_fixed_crop()
-            if hasattr(self, "_hide_action_panel"):
-                self._hide_action_panel()
-            self.update_crop_size_label(None)
-            self._set_preview_placeholder()
-
-    def on_custom_edit(self):
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle("カスタムサイズを編集")
-        layout = QtWidgets.QVBoxLayout(dialog)
-
-        # このダイアログだけダークに
-        dialog.setStyleSheet("""
-        QDialog { background: #121212; color: #e0e0e0; }
-        QLabel  { color: #e0e0e0; }
-
-        /* 入力欄 */
-        QLineEdit {
-            background: #1e1e1e;
-            color: #e0e0e0;
-            border: 1px solid #3a3a3a;
-            selection-background-color: #2d6cdf;  /* 選択時のハイライト */
-        }
-        QLineEdit:focus { border: 1px solid #5a9bff; }
-        /* プレースホルダ（Qtが対応していれば有効） */
-        QLineEdit::placeholder { color: #9aa0a6; }
-
-        /* OK / Cancel ボタン */
-        QDialogButtonBox QPushButton {
-            background: #2b2b2b;
-            color: #e0e0e0;
-            border: 1px solid #3a3a3a;
-            padding: 4px 10px;
-        }
-        QDialogButtonBox QPushButton:hover  { background: #333333; }
-        QDialogButtonBox QPushButton:pressed{ background: #222222; }
-        """)
-
-        # タイトルバーもダーク化：
-        QtCore.QTimer.singleShot(0, lambda: _enable_dark_titlebar(dialog))
-
-        width_edit = QtWidgets.QLineEdit()
-        height_edit = QtWidgets.QLineEdit()
-        width_edit.setPlaceholderText("幅 (例: 1024)")
-        height_edit.setPlaceholderText("高さ (例: 768)")
-
-        # ★ 追加: 半角数字1～4桁のみ許可（全角不可）
-        rx_validator = QtGui.QRegularExpressionValidator(
-            QtCore.QRegularExpression(r"[0-9]{1,4}")
-        )
-        width_edit.setValidator(rx_validator)
-        height_edit.setValidator(rx_validator)
-
-        if self.custom_size:
-            try:
-                w, h = self.custom_size
-                width_edit.setText(str(w))
-                height_edit.setText(str(h))
-            except Exception:
-                pass
-
-        layout.addWidget(QtWidgets.QLabel("幅:"))
-        layout.addWidget(width_edit)
-        layout.addWidget(QtWidgets.QLabel("高さ:"))
-        layout.addWidget(height_edit)
-
-        btn_box = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.StandardButton.Ok |
-            QtWidgets.QDialogButtonBox.StandardButton.Cancel
-        )
-        layout.addWidget(btn_box)
-        btn_box.accepted.connect(dialog.accept)
-        btn_box.rejected.connect(dialog.reject)
-
-        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
-            try:
-                w_text = width_edit.text()
-                h_text = height_edit.text()
-
-                # ★ 空欄不可 / 半角数字のみ / 1～4桁
-                if (not re.fullmatch(r"[0-9]{1,4}", w_text) or
-                    not re.fullmatch(r"[0-9]{1,4}", h_text)):
-                    return
-
-                w = int(w_text)
-                h = int(h_text)
-
-                # ★ 1以上 / 上限9999
-                if not (1 <= w <= 9999 and 1 <= h <= 9999):
-                    return
-
-                self.custom_size = (w, h)
-                self.update_custom_edit_action_text()
-
-                if self.custom_toggle_action.isChecked():
-                    # すでにON：ここでサイズを即反映
-                    if hasattr(self, "crop_actions"):
-                        for act in self.crop_actions.values():
-                            act.setChecked(False)
-
-                    # 念のため checked 状態は保ったまま反映
-                    blocker = QtCore.QSignalBlocker(self.custom_toggle_action)
-                    self.custom_toggle_action.setChecked(True)
-                    del blocker
-
-                    self.fixed_crop_triggered(self.custom_size, True)
-                else:
-                    # OFF → ON に切り替え（適用は on_custom_toggle 側で実施）
-                    self.custom_toggle_action.setChecked(True)
-
-            except Exception:
-                pass
-        # Cancel：何もしない
     def _set_action_panel_escape_enabled(self, enabled: bool):
         try:
             panel = getattr(self, "_action_panel", None)
@@ -13858,10 +13747,12 @@ class CropperApp(QtWidgets.QMainWindow):
     def _on_crop_size_edit_started(self):
         self._crop_size_editing = True
         self._set_action_panel_escape_enabled(False)
+        self._update_approximation_controls()
 
     def _on_crop_size_edit_finished(self):
         self._crop_size_editing = False
         self._set_action_panel_escape_enabled(True)
+        self._update_approximation_controls()
 
         try:
             w = getattr(self, "crop_size_label", None)
@@ -13882,64 +13773,8 @@ class CropperApp(QtWidgets.QMainWindow):
             f"fixed_size={getattr(self.label, 'fixed_crop_size', None)!r} "
             f"aspect_lock={getattr(self.label, '_aspect_lock', None)!r}"
         )
-        new_size = (int(w), int(h))
-        self.custom_size = new_size
-        self.update_custom_edit_action_text()
-
-        # 同じ固定サイズを入れた場合は何もしない
-        # （固定解除にはせず、そのまま維持する）
-        try:
-            if (
-                getattr(self.label, "fixed_crop_mode", False)
-                and getattr(self.label, "fixed_crop_size", None) == new_size
-            ):
-                if bool(getattr(self.label, "_aspect_lock", False)):
-                    try:
-                        self.label._aspect_base_wh = new_size
-                        self.label._aspect_ratio = float(new_size[0]) / float(new_size[1])
-                    except Exception:
-                        self.label._aspect_ratio = None
-
-                    try:
-                        panel = getattr(self, "_nudge_overlay", None)
-                        if panel and hasattr(panel, "update_aspect_base"):
-                            panel.update_aspect_base(new_size)
-                    except Exception:
-                        pass
-                return
-        except Exception:
-            pass
-
-        try:
-            if hasattr(self, "crop_actions"):
-                for act in self.crop_actions.values():
-                    act.setChecked(False)
-        except Exception:
-            pass
-
-        try:
-            if hasattr(self, "custom_toggle_action"):
-                blocker = QtCore.QSignalBlocker(self.custom_toggle_action)
-                self.custom_toggle_action.setChecked(True)
-                del blocker
-        except Exception:
-            pass
-
-        self.fixed_crop_triggered(self.custom_size, True)
-
-        if bool(getattr(self.label, "_aspect_lock", False)):
-            try:
-                self.label._aspect_base_wh = new_size
-                self.label._aspect_ratio = float(new_size[0]) / float(new_size[1])
-            except Exception:
-                self.label._aspect_ratio = None
-
-            try:
-                panel = getattr(self, "_nudge_overlay", None)
-                if panel and hasattr(panel, "update_aspect_base"):
-                    panel.update_aspect_base(new_size)
-            except Exception:
-                pass
+        if self._apply_fixed_size((w, h)):
+            self._sync_aspect_base_to_current()
 
     def _rect_size_for_label(self, rect, img_space=False):
         if rect is None:
@@ -14001,20 +13836,6 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception:
             self._crop_state.leave_fixed_mode()
 
-        # --- 6) プリセットやカスタムのUIをリセット ---
-        if hasattr(self, "crop_actions"):
-            for act in self.crop_actions.values():
-                try:
-                    act.setChecked(False)
-                except Exception:
-                    pass
-        if getattr(self, "custom_action", None):
-            try:
-                if self.custom_action.isChecked():
-                    self.custom_action.setChecked(False)
-            except Exception:
-                pass
-
         # --- 7) 内部保持・表示のリセット ---
         self._crop_rect = None
         self._crop_state.confirm_selection(None)
@@ -14043,52 +13864,22 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception:
             pass
 
-    def fixed_crop_triggered(self, size_tuple, from_toggle: bool = False):
-        log_debug(
-            f"[crop-edit] fixed_crop_triggered size={size_tuple!r} "
-            f"from_toggle={from_toggle!r} "
-            f"current_fixed={getattr(self.label, 'fixed_crop_mode', None)!r} "
-            f"current_size={getattr(self.label, 'fixed_crop_size', None)!r}"
-        )
-        current = self.label.fixed_crop_mode and self.label.fixed_crop_size == size_tuple
-        if current:
-            self.label.clear_fixed_crop()
-            self._crop_rect = None
-            if self._action_panel:
-                self._action_panel.close()
-                self._action_panel = None
-            for act in self.crop_actions.values():
-                act.setChecked(False)
-            if hasattr(self, "custom_action"):
-                self.custom_action.setChecked(False)
-            return
+    def _apply_fixed_size(self, size: tuple[int, int]) -> bool:
+        if self.image is None or self.label.pixmap() is None:
+            return False
+        fixed = self._crop_state.snapshot.fixed
+        if self.label.fixed_crop_mode and fixed is not None:
+            if (fixed.right - fixed.left, fixed.bottom - fixed.top) == size:
+                return True
 
-        # --- それ以外は普通にON ---
-        if size_tuple not in self.crop_actions:
-            self.custom_action.setChecked(True)
-            for act in self.crop_actions.values():
-                act.setChecked(False)
-        else:
-            # 通常のプリセット
-            self.custom_action.setChecked(False)
-            for k, act in self.crop_actions.items():
-                act.setChecked(k == size_tuple)
-        # 枠を有効化
-        if self.label.pixmap():
-            self.label.start_fixed_crop(size_tuple)
-            rect = self.label.fixed_crop_rect
-            if rect:
-                # 追加: 画像座標の矩形も保持して即更新
-                if self.label.fixed_crop_rect_img is not None:
-                    self._crop_state.confirm_selection(self._crop_state.snapshot.fixed)
-                    self.update_crop_size_label(self._crop_rect_img, img_space=True)
-                    self._schedule_preview(self._crop_rect_img)
-
-                pos = QtCore.QPoint(rect.x() + rect.width(), rect.y() + rect.height())
-                pos.setX(min(pos.x(), self.label.width() - 60))
-                pos.setY(min(pos.y(), self.label.height() - 40))
-                self._crop_rect = rect
-                self.show_action_panel(rect, pos)
+        self.label.start_fixed_crop(size)
+        self.update_crop_size_label(self._crop_rect_img, img_space=True)
+        self._schedule_preview(self._crop_rect_img)
+        rect = self.label.fixed_crop_rect
+        if rect:
+            self._crop_rect = rect
+            self.show_action_panel(rect, True)
+        return True
 
     def safe_update_preview(self, crop_rect):
         try:
@@ -14390,7 +14181,7 @@ class CropperApp(QtWidgets.QMainWindow):
         bounds = QtCore.QRect(0, 0, int(img.width), int(img.height))
 
         if getattr(self.label, "fixed_crop_mode", False) and getattr(self.label, "fixed_crop_rect_img", None) is not None:
-            new_rect, clipped = self.label._adjust_existing_rect_into_image(self.label.fixed_crop_rect_img)
+            new_rect = self.label._fit_fixed_rect(self.label.fixed_crop_rect_img)
             if new_rect is not None:
                 if QtCore.QRect(self.label.fixed_crop_rect_img) != QtCore.QRect(new_rect):
                     changed = True
@@ -14617,17 +14408,21 @@ class CropperApp(QtWidgets.QMainWindow):
         self.show_image()
 
     def _schedule_preview(self, img_rect):
-        self._pending_preview_rect = QtCore.QRect(img_rect) if img_rect else None
+        self._pending_preview = (
+            (self.image, self._crop_state.snapshot, QtCore.QRect(img_rect)) if img_rect else None
+        )
         if not self._preview_timer.isActive():
             self._preview_timer.start()
 
     def _preview_now(self):
-        if self._pending_preview_rect is not None:
-            self.safe_update_preview(self._pending_preview_rect)
-            self._pending_preview_rect = None
-        else:
-            # 直近の更新が無ければ止めて待機（無駄に回さない）
+        request, self._pending_preview = self._pending_preview, None
+        if request is None:
             self._preview_timer.stop()
+            return
+        image, snapshot, rect = request
+        # CropState publishes a new immutable snapshot for every transition.
+        if image is self.image and snapshot is self._crop_state.snapshot:
+            self.safe_update_preview(rect)
 
     def _read_color_setting(self, key: str, default_hex: str) -> QtGui.QColor:
         s = self.settings.value(key, type=str)
@@ -14789,11 +14584,6 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception: pass
         try: self.label.set_adjust_mode(False)
         except Exception: pass
-
-        # 2.5) 固定モードだった場合はメニュー側のチェックも必ず解除
-        if was_fixed:
-            try: self._unset_fixed_crop_ui()
-            except Exception: pass
 
         # 3) アクションパネルを閉じる
         try: self._hide_action_panel()
