@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from crop_presets import CropPresets, PresetSize, validate_preset_size
+from crop_presets import DEFAULT_CROP_PRESETS, CropPresets, PresetSize, validate_preset_size
 
 
 class _PresetDelegate(QtWidgets.QStyledItemDelegate):
@@ -334,7 +334,7 @@ class CropPresetPanel(QtWidgets.QFrame):
             self.changed.emit()
 
     def _reset(self) -> None:
-        if self._confirm('固定サイズ一覧を初期の6件に戻しますか？'):
+        if self._confirm(f'固定サイズ一覧を初期の{len(DEFAULT_CROP_PRESETS)}件に戻しますか？'):
             self.presets.reset()
             self._refresh()
             self.changed.emit()

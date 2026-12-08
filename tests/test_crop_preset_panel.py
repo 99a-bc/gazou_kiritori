@@ -35,6 +35,22 @@ def shown_window(*, with_image=True, image_size=(1200, 800), another_image=False
 
 
 class CropPresetPanelTests(unittest.TestCase):
+    def test_reset_confirmation_matches_the_number_of_defaults(self):
+        with shown_window(with_image=False) as (window, _):
+            window.crop_presets.add((32, 16))
+            edited = window.crop_presets.sizes
+            window.btn_crop_presets.click()
+            panel = window.crop_preset_panel
+            buttons = QtWidgets.QMessageBox.StandardButton
+            with patch.object(QtWidgets.QMessageBox, 'question',
+                              side_effect=[buttons.No, buttons.Yes]) as question:
+                for expected in (edited, DEFAULT_CROP_PRESETS):
+                    panel.reset_button.click()
+                    self.assertEqual(question.call_args.args[2],
+                                     f'固定サイズ一覧を初期の{len(DEFAULT_CROP_PRESETS)}件に戻しますか？')
+                    self.assertEqual(window.crop_presets.sizes, expected)
+                    self.assertEqual(panel.grid.count(), len(expected))
+
     def test_fixed_preview_follows_next_and_previous_image(self):
         with shown_window(with_image=False) as (window, root):
             for name, color in (("a.png", "blue"), ("b.png", "red")):
