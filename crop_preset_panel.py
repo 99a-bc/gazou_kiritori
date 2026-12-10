@@ -55,6 +55,8 @@ class _PresetGrid(QtWidgets.QListWidget):
         self._scroll_timer = QtCore.QTimer(self, interval=50)
         self._scroll_timer.timeout.connect(self._scroll_drag)
         self.setViewMode(QtWidgets.QListView.ViewMode.IconMode)
+        # Reordering is handled by the edit-mode mouse handlers below.
+        self.setMovement(QtWidgets.QListView.Movement.Static)
         self.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)
         self.setUniformItemSizes(True)
         self.setMouseTracking(True)
@@ -216,7 +218,7 @@ class CropPresetPanel(QtWidgets.QFrame):
         self.setGeometry(self.parentWidget().rect())
         self.show()
         self.raise_()
-        self.close_button.setFocus()
+        self.setFocus()
 
     def close_panel(self) -> None:
         self.hide()

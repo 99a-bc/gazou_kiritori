@@ -65,6 +65,7 @@ from vfs_memzip import MemZipRegistry
 
 APP_NAME = "画像切り取りツール"
 APP_VERSION = "1.4.0"
+FIXED_CROP_BORDER_COLOR = QtCore.Qt.GlobalColor.blue
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 
@@ -4495,7 +4496,7 @@ class CropLabel(QtWidgets.QLabel):
                     rect_y = min(y1, y2)
                     rect_w = abs(x2 - x1)
                     rect_h = abs(y2 - y1)
-                    pen = QtGui.QPen(QtCore.Qt.GlobalColor.blue, 2, QtCore.Qt.PenStyle.SolidLine)
+                    pen = QtGui.QPen(FIXED_CROP_BORDER_COLOR, 2, QtCore.Qt.PenStyle.SolidLine)
                     painter.setPen(pen)
                     painter.setBrush(QtGui.QColor(30, 120, 255, 60))
                     painter.drawRect(rect_x, rect_y, rect_w, rect_h)
@@ -6230,8 +6231,10 @@ class CropperApp(QtWidgets.QMainWindow):
 
         # --- 画像外禁止 ---
         constrain_tip = (
-            "自由矩形は画像内に制限します。固定矩形は寸法を維持し、軸ごとに画像内に収まる位置か、"
-            "画像全体を覆う位置に制限します。"
+            "自由矩形：画像内に収めます。\n"
+            "固定矩形：サイズを維持して位置を調整します。\n"
+            "画像より大きい軸では、画像全体を覆うように\n"
+            "必要なはみ出しを許容します。"
         )
         self.chk_constrain_crop_quick = ToggleSwitch(width=40, height=18)
         self.chk_constrain_crop_quick.setChecked(bool(getattr(self, "constrain_crop_to_image", False)))
@@ -6435,11 +6438,12 @@ class CropperApp(QtWidgets.QMainWindow):
         self.btn_crop_presets.setAccessibleName("固定サイズ")
         self.btn_crop_presets.setFixedSize(self.btn_bg_remove.size())
         self.btn_crop_presets.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_crop_presets.setStyleSheet("""
-            QPushButton { background:#2b2b2b; color:#e0e0e0; border:2px solid #659aff;
-                          border-radius:10px; padding:0px; font-size:11pt; }
-            QPushButton:hover, QPushButton:focus { background:#35475f; border-color:#a2c4ff; }
-            QPushButton:pressed { background:#232e40; }
+        border_color = QtGui.QColor(FIXED_CROP_BORDER_COLOR).name()
+        self.btn_crop_presets.setStyleSheet(f"""
+            QPushButton {{ background:#2b2b2b; color:#e0e0e0; border:2px solid {border_color};
+                           border-radius:10px; padding:0px; font-size:11pt; }}
+            QPushButton:hover, QPushButton:focus {{ background:#35475f; }}
+            QPushButton:pressed {{ background:#232e40; }}
         """)
         flip_row.addWidget(self.btn_crop_presets, 0, QtCore.Qt.AlignmentFlag.AlignBottom)
         flip_row.addStretch(1)

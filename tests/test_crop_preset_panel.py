@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import gazou_kiritori as application
 from PIL import Image, ImageDraw
-from PyQt6 import QtCore, QtTest, QtWidgets
+from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 
 from app_settings import read_crop_presets
 from crop_geometry import CropBox
@@ -35,6 +35,100 @@ def shown_window(*, with_image=True, image_size=(1200, 800), another_image=False
 
 
 class CropPresetPanelTests(unittest.TestCase):
+    def test_normal_drag_keeps_cards_in_place_and_edit_drag_persists(self):
+        with shown_window() as (window, root):
+            window.btn_crop_presets.click()
+            panel = window.crop_preset_panel
+            grid = panel.grid
+            left = QtCore.Qt.MouseButton.LeftButton
+            grid.doItemsLayout()
+            cells = [grid.visualItemRect(grid.item(i)) for i in range(3)]
+            start, end = (cell.center() for cell in cells[:2])
+            self.assertEqual(grid.movement(), QtWidgets.QListView.Movement.Static)
+            QtTest.QTest.mousePress(grid.viewport(), left, pos=start)
+            QtTest.QTest.mouseMove(grid.viewport(), end)
+            self.assertEqual([grid.visualItemRect(grid.item(i)) for i in range(3)], cells)
+            QtTest.QTest.mouseRelease(grid.viewport(), left, pos=end)
+            self.assertTrue(panel.isVisible())
+            self.assertIsNone(window._crop_state.snapshot.fixed)
+            self.assertEqual(window.crop_presets.sizes, DEFAULT_CROP_PRESETS)
+
+            QtTest.QTest.mouseClick(grid.viewport(), left, pos=start)
+            self.assertFalse(panel.isVisible())
+            fixed = window._crop_state.snapshot.fixed
+            self.assertEqual((fixed.right - fixed.left, fixed.bottom - fixed.top),
+                             DEFAULT_CROP_PRESETS[0])
+
+            window.btn_crop_presets.click()
+            panel.mode_button.click()
+            grid.doItemsLayout()
+            start, end = [grid.visualItemRect(grid.item(i)).center() for i in range(2)]
+            QtTest.QTest.mousePress(grid.viewport(), left, pos=start)
+            QtTest.QTest.mouseMove(grid.viewport(), end)
+            QtTest.QTest.mouseRelease(grid.viewport(), left, pos=end)
+            reordered = DEFAULT_CROP_PRESETS[:2][::-1] + DEFAULT_CROP_PRESETS[2:]
+            self.assertEqual(window.crop_presets.sizes, reordered)
+            window.settings.sync()
+            window.close()
+            with patch.object(application, '__file__', str(root / 'gazou_kiritori.py')):
+                reopened = application.CropperApp()
+            try:
+                self.assertEqual(reopened.crop_presets.sizes, reordered)
+            finally:
+                reopened.close()
+                reopened.deleteLater()
+
+    def test_overlay_focus_keeps_close_available_to_keyboard(self):
+        with shown_window() as (window, _):
+            panel = window.crop_preset_panel
+            window.btn_crop_presets.setFocus()
+            window.btn_crop_presets.click()
+            self.assertTrue(panel.hasFocus())
+            self.assertFalse(panel.close_button.hasFocus())
+            QtTest.QTest.keyClick(panel, QtCore.Qt.Key.Key_Tab)
+            self.assertTrue(panel.close_button.hasFocus())
+            QtTest.QTest.keyClick(panel.close_button, QtCore.Qt.Key.Key_Space)
+            self.assertFalse(panel.isVisible())
+            self.assertTrue(window.btn_crop_presets.hasFocus())
+            window.btn_crop_presets.click()
+            QtTest.QTest.keyClick(panel, QtCore.Qt.Key.Key_Escape)
+            self.assertFalse(panel.isVisible())
+
+    def test_fixed_size_button_and_rectangle_render_the_same_blue(self):
+        with shown_window() as (window, _):
+            self.assertTrue(window._apply_fixed_size((512, 512)))
+            rect = window._current_fixed_label_rect()
+            canvas = window.label.grab().toImage()
+            button = window.btn_crop_presets.grab().toImage()
+            expected = QtGui.QColor(QtCore.Qt.GlobalColor.blue)
+            self.assertEqual(canvas.pixelColor(rect.center().x(), rect.top()), expected)
+            self.assertEqual(button.pixelColor(button.width() // 2, 0), expected)
+
+    def test_image_constraint_tooltip_fits_the_popup(self):
+        with shown_window() as (window, _):
+            toggle = window.chk_constrain_crop_quick
+            text = toggle.toolTip()
+            self.assertIn('自由矩形', text)
+            self.assertIn('サイズを維持', text)
+            self.assertIn('はみ出しを許容', text)
+            pos = toggle.rect().center()
+            event = QtGui.QHelpEvent(QtCore.QEvent.Type.ToolTip, pos, toggle.mapToGlobal(pos))
+            QtWidgets.QApplication.sendEvent(toggle, event)
+            popup = toggle._softtip_popup
+            try:
+                self.assertTrue(popup.isVisible())
+                self.assertEqual(popup._lab.text(), text)
+                self.assertGreater(len(text.splitlines()), 1)
+                metrics = popup._lab.fontMetrics()
+                self.assertLessEqual(metrics.boundingRect(popup._lab.contentsRect(),
+                                                          int(QtCore.Qt.AlignmentFlag.AlignLeft),
+                                                          text).height(),
+                                     popup._lab.contentsRect().height())
+                for line in text.splitlines():
+                    self.assertLessEqual(metrics.horizontalAdvance(line), popup._lab.contentsRect().width())
+            finally:
+                popup.close()
+
     def test_reset_confirmation_matches_the_number_of_defaults(self):
         with shown_window(with_image=False) as (window, _):
             window.crop_presets.add((32, 16))
