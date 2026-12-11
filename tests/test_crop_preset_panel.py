@@ -78,6 +78,97 @@ class CropPresetPanelTests(unittest.TestCase):
                 reopened.close()
                 reopened.deleteLater()
 
+    def test_drag_visuals_follow_the_pointer_and_match_the_drop(self):
+        for source, destination in ((0, 1), (1, 0), (0, 3), (0, 17)):
+            with self.subTest(source=source, destination=destination), shown_window() as (window, _):
+                window.resize(1400, 1050)
+                panel = window.crop_preset_panel
+                window.btn_crop_presets.click()
+                panel.mode_button.click()
+                grid = panel.grid
+                grid.doItemsLayout()
+                left = QtCore.Qt.MouseButton.LeftButton
+                cursor = QtCore.Qt.CursorShape
+                start_rect = grid.visualItemRect(grid.item(source))
+                start = start_rect.center()
+                QtTest.QTest.mouseMove(grid.viewport(), start)
+                self.assertEqual(grid.viewport().cursor().shape(), cursor.OpenHandCursor)
+                QtTest.QTest.mousePress(grid.viewport(), left, pos=start)
+                self.assertFalse(grid._ghost.isVisible())
+                before = grid.viewport().grab().toImage().pixelColor(start_rect.topLeft() + QtCore.QPoint(14, 12))
+                first_move = grid.visualItemRect(grid.item(destination % 6)).center()
+                QtTest.QTest.mouseMove(grid.viewport(), first_move)
+                self.assertEqual(grid.viewport().cursor().shape(), cursor.ClosedHandCursor)
+                self.assertTrue(grid._ghost.isVisible())
+                self.assertAlmostEqual(grid._ghost.graphicsEffect().opacity(), 0.75)
+                self.assertEqual(grid._ghost.size(), start_rect.size())
+                self.assertEqual(grid._ghost.pos() + start - start_rect.topLeft(),
+                                 grid.viewport().mapTo(panel, first_move))
+                after = grid.viewport().grab().toImage().pixelColor(start_rect.topLeft() + QtCore.QPoint(14, 12))
+                self.assertLess(after.value(), before.value())
+                if destination == 17:
+                    grid.verticalScrollBar().setValue(grid.verticalScrollBar().maximum())
+                target = grid.visualItemRect(grid.item(destination))
+                end = target.center()
+                QtTest.QTest.mouseMove(grid.viewport(), end)
+                self.assertEqual(grid.drop_row, destination)
+                self.assertTrue(grid._insertion_line.isVisible())
+                edge = target.right() if source < destination else target.left()
+                self.assertLessEqual(abs(grid._insertion_line.geometry().center().x() - edge), 3)
+                QtTest.QTest.mouseRelease(grid.viewport(), left, pos=end)
+                expected = list(DEFAULT_CROP_PRESETS)
+                expected.insert(destination, expected.pop(source))
+                self.assertEqual(window.crop_presets.sizes, tuple(expected))
+                self.assertFalse(grid._ghost.isVisible())
+                self.assertFalse(grid._insertion_line.isVisible())
+                self.assertEqual(grid.dragged_row, -1)
+                self.assertFalse(grid._scroll_timer.isActive())
+
+    def test_cancelled_drags_restore_visuals_and_stop_edge_scrolling(self):
+        for route in ('escape', 'edit mode', 'outside'):
+            with self.subTest(route=route), shown_window() as (window, _):
+                panel = window.crop_preset_panel
+                window.btn_crop_presets.click()
+                panel.mode_button.click()
+                grid = panel.grid
+                grid.doItemsLayout()
+                left = QtCore.Qt.MouseButton.LeftButton
+                start = grid.visualItemRect(grid.item(0)).center()
+                edge = grid.viewport().rect().bottomRight() - QtCore.QPoint(24, 3)
+                QtTest.QTest.mousePress(grid.viewport(), left, pos=start)
+                QtTest.QTest.mouseMove(grid.viewport(), edge)
+                self.assertTrue(grid._scroll_timer.isActive())
+                bar = grid.verticalScrollBar()
+                wheel = QtGui.QWheelEvent(
+                    QtCore.QPointF(edge), QtCore.QPointF(grid.viewport().mapToGlobal(edge)),
+                    QtCore.QPoint(), QtCore.QPoint(0, -120), left,
+                    QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.ScrollPhase.NoScrollPhase, False,
+                )
+                before = bar.value()
+                QtWidgets.QApplication.sendEvent(grid.viewport(), wheel)
+                self.assertEqual(bar.value(), min(before + 50, bar.maximum()))
+                self.assertEqual(grid.drop_row, grid._row_at(edge))
+                self.assertTrue(grid._ghost.isVisible())
+                before = bar.value()
+                QtTest.QTest.qWait(120)
+                self.assertGreater(bar.value(), before)
+                self.assertEqual(grid.drop_row, grid._row_at(edge))
+                if route == 'escape':
+                    QtTest.QTest.keyClick(grid, QtCore.Qt.Key.Key_Escape)
+                elif route == 'edit mode':
+                    panel.mode_button.click()
+                else:
+                    outside = QtCore.QPoint(-20, edge.y())
+                    QtTest.QTest.mouseMove(grid.viewport(), outside)
+                    self.assertFalse(grid._insertion_line.isVisible())
+                    QtTest.QTest.mouseRelease(grid.viewport(), left, pos=outside)
+                self.assertFalse(grid._ghost.isVisible())
+                self.assertFalse(grid._insertion_line.isVisible())
+                self.assertFalse(grid._scroll_timer.isActive())
+                self.assertEqual(grid.dragged_row, -1)
+                self.assertNotEqual(grid.viewport().cursor().shape(), QtCore.Qt.CursorShape.ClosedHandCursor)
+                self.assertEqual(window.crop_presets.sizes, DEFAULT_CROP_PRESETS)
+
     def test_overlay_focus_keeps_close_available_to_keyboard(self):
         with shown_window() as (window, _):
             panel = window.crop_preset_panel
@@ -94,15 +185,47 @@ class CropPresetPanelTests(unittest.TestCase):
             QtTest.QTest.keyClick(panel, QtCore.Qt.Key.Key_Escape)
             self.assertFalse(panel.isVisible())
 
-    def test_fixed_size_button_and_rectangle_render_the_same_blue(self):
+    def test_fixed_size_button_and_rectangle_render_their_own_colors(self):
         with shown_window() as (window, _):
             self.assertTrue(window._apply_fixed_size((512, 512)))
             rect = window._current_fixed_label_rect()
             canvas = window.label.grab().toImage()
             button = window.btn_crop_presets.grab().toImage()
-            expected = QtGui.QColor(QtCore.Qt.GlobalColor.blue)
-            self.assertEqual(canvas.pixelColor(rect.center().x(), rect.top()), expected)
-            self.assertEqual(button.pixelColor(button.width() // 2, 0), expected)
+            self.assertEqual(canvas.pixelColor(rect.center().x(), rect.top()), QtGui.QColor('#0000ff'))
+            self.assertEqual(button.pixelColor(button.width() // 2, 0), QtGui.QColor('#4169ff'))
+
+    def test_closing_overlay_does_not_keep_the_button_background_lit(self):
+        for route in ('close', 'escape', 'outside', 'select'):
+            with self.subTest(route=route), shown_window() as (window, _):
+                button = window.btn_crop_presets
+                panel = window.crop_preset_panel
+                left = QtCore.Qt.MouseButton.LeftButton
+                key = QtCore.Qt.Key
+                # Move the logical pointer away and keep keyboard focus on the opener.
+                window.label.setFocus()
+                baseline = button.grab().toImage()
+                button.setFocus(QtCore.Qt.FocusReason.TabFocusReason)
+                QtTest.QTest.keyClick(button, key.Key_Space)
+                self.assertTrue(panel.isVisible())
+                if route == 'close':
+                    QtTest.QTest.mouseClick(panel.close_button, left)
+                elif route == 'escape':
+                    QtTest.QTest.keyClick(panel, key.Key_Escape)
+                elif route == 'outside':
+                    QtTest.QTest.mouseClick(window.label, left)
+                else:
+                    grid = panel.grid
+                    QtTest.QTest.mouseClick(grid.viewport(), left,
+                                            pos=grid.visualItemRect(grid.item(0)).center())
+                self.assertFalse(panel.isVisible())
+                sample = QtCore.QPoint(10, button.height() // 2)
+                self.assertEqual(button.grab().toImage().pixelColor(sample), QtGui.QColor('#2b2b2b'))
+                if route != 'select':
+                    self.assertTrue(button.hasFocus())
+                    self.assertNotEqual(button.grab().toImage(), baseline)
+                QtTest.QTest.mousePress(button, left)
+                self.assertEqual(button.grab().toImage().pixelColor(sample), QtGui.QColor('#232e40'))
+                QtTest.QTest.mouseRelease(button, left)
 
     def test_image_constraint_tooltip_fits_the_popup(self):
         with shown_window() as (window, _):

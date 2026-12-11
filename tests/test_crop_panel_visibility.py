@@ -61,3 +61,44 @@ class CropPanelVisibilityTests(unittest.TestCase):
             self.assertEqual(grid_bar.value(), 0)
             wheel_over_list(-120)
             self.assertGreater(grid_bar.value(), 0)
+
+    def test_preset_wheel_moves_by_fifty_pixels_independent_of_thumbnail_step(self):
+        with shown_window() as (window, _):
+            window.resize(1600, 900)
+            QtTest.QTest.qWait(140)
+            window.btn_crop_presets.click()
+            panel = window.crop_preset_panel
+            grid = panel.grid
+            bar = grid.verticalScrollBar()
+            self.assertEqual(grid.count(), 18)
+            self.assertGreater(bar.maximum(), 100)
+
+            def wheel(angle, pixels=0):
+                viewport = grid.viewport()
+                pos = viewport.rect().center()
+                event = QtGui.QWheelEvent(
+                    QtCore.QPointF(pos), QtCore.QPointF(viewport.mapToGlobal(pos)),
+                    QtCore.QPoint(0, pixels), QtCore.QPoint(0, angle),
+                    QtCore.Qt.MouseButton.NoButton, QtCore.Qt.KeyboardModifier.NoModifier,
+                    QtCore.Qt.ScrollPhase.NoScrollPhase, False,
+                )
+                QtCore.QCoreApplication.sendEvent(viewport, event)
+                self.assertTrue(event.isAccepted())
+
+            for editing, thumb_step in ((False, 1), (True, 70)):
+                panel.mode_button.setChecked(editing)
+                window.thumb_scroll_step = thumb_step
+                window._apply_thumb_scroll_step()
+                self.assertEqual(window.listview.verticalScrollBar().singleStep(), thumb_step)
+                bar.setValue(0)
+                for delta, expected in ((-120, 50), (-120, 100), (120, 50), (240, 0)):
+                    wheel(delta)
+                    self.assertEqual(bar.value(), expected)
+                wheel(-30)
+                wheel(-90)
+                self.assertEqual(bar.value(), 50)
+                wheel(-120, -7)
+                self.assertEqual(bar.value(), 57)
+                bar.setValue(bar.maximum() - 10)
+                wheel(-120)
+                self.assertEqual(bar.value(), bar.maximum())

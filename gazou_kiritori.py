@@ -6438,12 +6438,12 @@ class CropperApp(QtWidgets.QMainWindow):
         self.btn_crop_presets.setAccessibleName("固定サイズ")
         self.btn_crop_presets.setFixedSize(self.btn_bg_remove.size())
         self.btn_crop_presets.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        border_color = QtGui.QColor(FIXED_CROP_BORDER_COLOR).name()
-        self.btn_crop_presets.setStyleSheet(f"""
-            QPushButton {{ background:#2b2b2b; color:#e0e0e0; border:2px solid {border_color};
-                           border-radius:10px; padding:0px; font-size:11pt; }}
-            QPushButton:hover, QPushButton:focus {{ background:#35475f; }}
-            QPushButton:pressed {{ background:#232e40; }}
+        self.btn_crop_presets.setStyleSheet("""
+            QPushButton { background:#2b2b2b; color:#e0e0e0; border:2px solid #4169ff;
+                           border-radius:10px; padding:0px; font-size:11pt; }
+            QPushButton:hover { background:#35475f; }
+            QPushButton:focus { text-decoration: underline; }
+            QPushButton:pressed { background:#232e40; }
         """)
         flip_row.addWidget(self.btn_crop_presets, 0, QtCore.Qt.AlignmentFlag.AlignBottom)
         flip_row.addStretch(1)
