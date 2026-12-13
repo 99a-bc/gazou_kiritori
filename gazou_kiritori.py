@@ -3523,12 +3523,11 @@ class CropLabel(QtWidgets.QLabel):
                     new_rect.setHeight(1)
 
                 if self._constrain_enabled():
+                    new_rect = self._clamp_aspect_resize_rect(
+                        QtCore.QPoint(ax, ay), x2, y2, clamp_handle, ratio,
+                    )
                     if self.fixed_crop_mode:
                         new_rect = self._fit_fixed_rect(new_rect)
-                    else:
-                        new_rect = self._clamp_aspect_resize_rect(
-                            QtCore.QPoint(ax, ay), x2, y2, clamp_handle, ratio,
-                        )
 
                 if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
                     self._crop_state.edit_box(image_box(new_rect), fixed=True)
@@ -3550,6 +3549,12 @@ class CropLabel(QtWidgets.QLabel):
         if getattr(self, "adjust_mode", False) and getattr(self, "_resize_handle", None):
             gx, gy = self.label_to_image_coords(pt.x(), pt.y())
             r0 = QtCore.QRect(self._resize_start_rect_img)
+
+            if self.fixed_crop_mode and self._constrain_enabled():
+                bounds = self._resize_bounds()
+                if bounds is not None:
+                    gx = min(max(gx, bounds.left()), bounds.right())
+                    gy = min(max(gy, bounds.top()), bounds.bottom())
 
             left, right = r0.left(), r0.right()
             top, bottom = r0.top(), r0.bottom()
@@ -4233,6 +4238,13 @@ class CropLabel(QtWidgets.QLabel):
             bottom = max(bottom, top + 1)
         return QtCore.QRect(QtCore.QPoint(int(left), int(top)), QtCore.QPoint(int(right), int(bottom)))
 
+    def _resize_bounds(self) -> QtCore.QRect | None:
+        bounds = self._crop_image_bounds()
+        # 固定枠の既存のはみ出しは許容し、ドラッグでそれ以上広げない。
+        if bounds is not None and self.fixed_crop_mode and self._resize_start_rect_img is not None:
+            return bounds.united(self._resize_start_rect_img)
+        return bounds
+
     def _clamp_aspect_resize_rect(
         self,
         anchor: QtCore.QPoint,
@@ -4241,8 +4253,10 @@ class CropLabel(QtWidgets.QLabel):
         handle: str,
         ratio: float,
     ) -> QtCore.QRect:
-        bounds = self._crop_image_bounds()
-        if bounds is None or ratio is None or ratio <= 0:
+        bounds = self._resize_bounds()
+        # 固定枠が範囲内なら従来の比率計算をそのまま使い、端への吸着は加えない。
+        if (bounds is None or ratio is None or ratio <= 0
+                or (self.fixed_crop_mode and bounds.contains(x2, y2))):
             return QtCore.QRect(
                 QtCore.QPoint(min(anchor.x(), x2), min(anchor.y(), y2)),
                 QtCore.QPoint(max(anchor.x(), x2), max(anchor.y(), y2)),
