@@ -218,7 +218,8 @@ RAR を扱いたい場合は以下のソフトをインストールし、コマ�
 
   <img src="images/screenshot_approximation_button.png" width="205">
 
-  「近似値モード」トグルを ON にすると、自由矩形が常時、自動で近似の固定サイズを反映するようになります。既存の矩形の移動や微調整では自動近似されません
+  「近似値モード」トグルを ON にすると、自由矩形が常時、自動で近似の固定サイズを反映するようになります。既存の矩形の移動や微調整では自動近似されません\
+  Shift + D キーでもトグルの ON/OFF を切り替え可能
 
   <img src="images/screenshot_approximation_mode.png" width="67">
 

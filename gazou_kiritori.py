@@ -5704,6 +5704,11 @@ class CropperApp(QtWidgets.QMainWindow):
         self.shortcut_constrain_crop.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
         self.shortcut_constrain_crop.activated.connect(self._toggle_constrain_crop_shortcut)
 
+        self.shortcut_approximation_mode = QShortcut(QKeySequence("Shift+D"), self)
+        self.shortcut_approximation_mode.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        self.shortcut_approximation_mode.setAutoRepeat(False)
+        self.shortcut_approximation_mode.activated.connect(self._toggle_approximation_mode_shortcut)
+
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1000, 700)
         self.setStyleSheet("QMainWindow { background: #121212; }")
@@ -6252,7 +6257,7 @@ class CropperApp(QtWidgets.QMainWindow):
         )
         self.chk_constrain_crop_quick = ToggleSwitch(width=40, height=18)
         self.chk_constrain_crop_quick.setChecked(bool(getattr(self, "constrain_crop_to_image", False)))
-        self.chk_constrain_crop_quick.setToolTip(constrain_tip)
+        self.chk_constrain_crop_quick.setToolTip(constrain_tip + "\nShift + C")
         self.chk_constrain_crop_quick.toggled.connect(self._on_constrain_crop_toggled)
 
         constrain_wrap = QtWidgets.QWidget()
@@ -6279,7 +6284,7 @@ class CropperApp(QtWidgets.QMainWindow):
         )
         self.chk_approximate_crop = ToggleSwitch(width=40, height=18)
         self.chk_approximate_crop.setAccessibleName("近似値モード")
-        self.chk_approximate_crop.setToolTip("新しい自由矩形のドラッグを終えたときに、登録サイズへ近似します")
+        self.chk_approximate_crop.setToolTip("新しい自由矩形のドラッグを終えたときに、登録サイズへ近似します\nShift + D")
         self.chk_approximate_crop.setChecked(self.auto_approximate_crop)
         self.chk_approximate_crop.toggled.connect(self._on_auto_approximation_toggled)
         constrain_lay.addWidget(self.approximation_mode_label, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
@@ -12132,6 +12137,17 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
+    def _toggle_approximation_mode_shortcut(self) -> None:
+        if self._crop_size_editing or self.crop_preset_panel.isVisible():
+            return
+        if QtWidgets.QApplication.activeModalWidget() is not None:
+            return
+        if isinstance(QtWidgets.QApplication.focusWidget(), (
+            QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox
+        )):
+            return
+        self.chk_approximate_crop.click()
+
     def _on_auto_approximation_toggled(self, checked: bool) -> None:
         self.auto_approximate_crop = checked
         self.settings.setValue(AUTO_APPROXIMATE_CROP_KEY, checked)
@@ -12157,6 +12173,7 @@ class CropperApp(QtWidgets.QMainWindow):
     def _update_approximation_controls(self) -> None:
         available = self._approximation_available()
         self.chk_approximate_crop.setEnabled(available)
+        self.shortcut_approximation_mode.setEnabled(available)
         self.approximation_mode_label.setEnabled(available)
         panel = getattr(self, "_action_panel", None)
         if panel is not None:
