@@ -6442,7 +6442,6 @@ class CropperApp(QtWidgets.QMainWindow):
             QPushButton { background:#2b2b2b; color:#e0e0e0; border:2px solid #4169ff;
                            border-radius:10px; padding:0px; font-size:11pt; }
             QPushButton:hover { background:#35475f; }
-            QPushButton:focus { text-decoration: underline; }
             QPushButton:pressed { background:#232e40; }
         """)
         flip_row.addWidget(self.btn_crop_presets, 0, QtCore.Qt.AlignmentFlag.AlignBottom)

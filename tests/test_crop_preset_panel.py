@@ -205,6 +205,8 @@ class CropPresetPanelTests(unittest.TestCase):
                 window.label.setFocus()
                 baseline = button.grab().toImage()
                 button.setFocus(QtCore.Qt.FocusReason.TabFocusReason)
+                self.assertTrue(button.hasFocus())
+                self.assertEqual(button.grab().toImage(), baseline)
                 QtTest.QTest.keyClick(button, key.Key_Space)
                 self.assertTrue(panel.isVisible())
                 if route == 'close':
@@ -222,7 +224,7 @@ class CropPresetPanelTests(unittest.TestCase):
                 self.assertEqual(button.grab().toImage().pixelColor(sample), QtGui.QColor('#2b2b2b'))
                 if route != 'select':
                     self.assertTrue(button.hasFocus())
-                    self.assertNotEqual(button.grab().toImage(), baseline)
+                self.assertEqual(button.grab().toImage(), baseline)
                 QtTest.QTest.mousePress(button, left)
                 self.assertEqual(button.grab().toImage().pixelColor(sample), QtGui.QColor('#232e40'))
                 QtTest.QTest.mouseRelease(button, left)
