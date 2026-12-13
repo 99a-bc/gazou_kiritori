@@ -5702,6 +5702,7 @@ class CropperApp(QtWidgets.QMainWindow):
 
         self.shortcut_constrain_crop = QShortcut(QKeySequence("Shift+C"), self)
         self.shortcut_constrain_crop.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        self.shortcut_constrain_crop.setAutoRepeat(False)
         self.shortcut_constrain_crop.activated.connect(self._toggle_constrain_crop_shortcut)
 
         self.shortcut_approximation_mode = QShortcut(QKeySequence("Shift+D"), self)

@@ -135,6 +135,29 @@ class ApproximationInteractionTests(unittest.TestCase):
             self.assertTrue(toggle.isChecked())
             dialog.close()
 
+    def test_shift_c_toggles_once_per_press_even_with_auto_repeat(self):
+        with shown_window() as (window, _):
+            toggle = window.chk_constrain_crop_quick
+            before = toggle.isChecked()
+            changes = QtTest.QSignalSpy(toggle.toggled)
+            shift = QtCore.Qt.KeyboardModifier.ShiftModifier
+            key = QtCore.Qt.Key.Key_C
+            QtTest.QTest.keyPress(window.label, key, shift)
+            self.assertEqual(toggle.isChecked(), not before)
+            for _ in range(3):
+                repeat = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, shift, "C", True)
+                QtWidgets.QApplication.sendEvent(window.label, repeat)
+            QtTest.QTest.keyRelease(window.label, key, shift)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(window.constrain_crop_to_image, not before)
+            QtTest.QTest.keyClick(window.label, key, shift)
+            self.assertEqual(len(changes), 2)
+            self.assertEqual(toggle.isChecked(), before)
+            toggle.click()
+            self.assertEqual(len(changes), 3)
+            self.assertEqual(window.constrain_crop_to_image, not before)
+            self.assertEqual(window.settings.value("constrain_crop_to_image", type=bool), not before)
+
     def test_toggle_tooltip_shortcuts_and_shift_c(self):
         with shown_window() as (window, _):
             constraint = window.chk_constrain_crop_quick
