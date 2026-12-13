@@ -8448,7 +8448,7 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception:
             pass
 
-        # 1) 画像 + フォルダを再構築
+        # 1) open_folder と同じ順でフォルダ・アーカイブ・画像を並べる
         try:
             import re
             def natural_key(s: str):
@@ -8456,6 +8456,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", b)]
 
             dirs: list[str] = []
+            archives: list[str] = []
             files: list[str] = []
             for name in os.listdir(folder):
                 p = os.path.join(folder, name)
@@ -8465,19 +8466,22 @@ class CropperApp(QtWidgets.QMainWindow):
                         continue
                 except Exception:
                     pass
+                if is_archive_file(p):
+                    archives.append(make_zip_uri(p, ""))
+                    continue
                 ext = os.path.splitext(p)[1].lower()
                 if ext in self.IMAGE_EXTENSIONS:
                     files.append(os.path.normpath(p))
 
             dirs.sort(key=natural_key)
+            archives.sort(key=natural_key)
             files.sort(key=natural_key)
 
             # 画像ナビ用は従来どおり画像のみ
             self.image_list = files
             self.folder = folder
 
-            # サムネ用は「フォルダ + 画像」
-            browser_list = dirs + files
+            browser_list = dirs + archives + files
 
         except Exception:
             # 失敗時は最低限
@@ -8485,6 +8489,7 @@ class CropperApp(QtWidgets.QMainWindow):
             self.folder = folder
             browser_list = self.image_list[:]
             dirs = []
+            archives = []
 
         # 2) index（画像リスト内の位置）と、ビュー上の行(row)を分けて計算
         try:
@@ -8521,8 +8526,8 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 self.current_index = 0
 
-        # フォルダを先頭に並べるので、ビュー上の行は「フォルダ数 + 画像index」
-        view_row = (len(dirs) + self.current_index) if self.image_list else -1
+        # 画像の前にフォルダとアーカイブがある分だけ選択行をずらす
+        view_row = (len(dirs) + len(archives) + self.current_index) if self.image_list else -1
         log_debug(f"[open] heavy: index={self.current_index} / count={len(self.image_list)} (view_row={view_row})")
 
 
