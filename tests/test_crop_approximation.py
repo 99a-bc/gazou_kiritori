@@ -61,6 +61,118 @@ class ApproximationGeometryTests(unittest.TestCase):
 
 
 class ApproximationInteractionTests(unittest.TestCase):
+    def test_shift_d_toggles_only_auto_mode_and_persists_like_click(self):
+        with shown_window() as (window, root):
+            toggle = window.chk_approximate_crop
+            shift = QtCore.Qt.KeyboardModifier.ShiftModifier
+            key = QtCore.Qt.Key.Key_D
+            self.select(window, CropBox.from_size(80, 85, 460, 350))
+            before = window._crop_state.snapshot
+            for expected in (True, False):
+                QtTest.QTest.keyClick(window.label, key, shift)
+                self.assertEqual(toggle.isChecked(), expected)
+                self.assertEqual(window.auto_approximate_crop, expected)
+                self.assertEqual(window.settings.value(AUTO_APPROXIMATE_CROP_KEY, type=bool), expected)
+                self.assertEqual(window._crop_state.snapshot, before)
+            toggle.click()
+            QtTest.QTest.keyClick(window.label, key, shift)
+            self.assertFalse(toggle.isChecked())
+            QtTest.QTest.keyClick(window.label, key, shift)
+            self.assertTrue(toggle.isChecked())
+            self.assertFalse(window.shortcut_approximation_mode.autoRepeat())
+            for _ in range(3):
+                event = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, shift, "D", True)
+                QtWidgets.QApplication.sendEvent(window.label, event)
+                self.assertTrue(toggle.isChecked())
+            self.assertEqual(window._crop_state.snapshot, before)
+            QtTest.QTest.keyClick(window.label, key)
+            self.assertNotEqual(window._crop_state.snapshot.confirmed, before.confirmed)
+            self.assertTrue(toggle.isChecked())
+            window.settings.sync()
+            window.close()
+            with patch.object(application, '__file__', str(root / 'gazou_kiritori.py')):
+                reopened = application.CropperApp()
+            try:
+                self.assertTrue(reopened.auto_approximate_crop)
+                self.assertTrue(reopened.chk_approximate_crop.isChecked())
+            finally:
+                reopened.close()
+                reopened.deleteLater()
+
+    def test_shift_d_respects_snap_editing_overlay_and_modal_dialog(self):
+        with shown_window() as (window, _):
+            toggle = window.chk_approximate_crop
+            shift = QtCore.Qt.KeyboardModifier.ShiftModifier
+            key = QtCore.Qt.Key.Key_D
+            QtTest.QTest.keyClick(window.label, key, shift)
+            self.assertTrue(toggle.isChecked())
+            for action in (window.act_multiple_32, window.act_multiple_64):
+                action.setChecked(True)
+                QtTest.QTest.keyClick(window.label, key, shift)
+                self.assertFalse(toggle.isEnabled())
+                self.assertTrue(toggle.isChecked())
+                self.assertTrue(window.settings.value(AUTO_APPROXIMATE_CROP_KEY, type=bool))
+                action.setChecked(False)
+                self.assertTrue(toggle.isEnabled())
+                self.assertTrue(window.auto_approximate_crop)
+            edit = QtWidgets.QLineEdit(window)
+            edit.show()
+            edit.setFocus()
+            get_qapplication().processEvents()
+            QtTest.QTest.keyClick(edit, key, shift)
+            self.assertEqual(edit.text().lower(), 'd')
+            self.assertTrue(toggle.isChecked())
+            edit.hide()
+            window.btn_crop_presets.click()
+            QtTest.QTest.keyClick(window.crop_preset_panel.close_button, key, shift)
+            self.assertTrue(toggle.isChecked())
+            window.crop_preset_panel.close_panel()
+            dialog = QtWidgets.QDialog(window)
+            dialog.setModal(True)
+            dialog.show()
+            get_qapplication().processEvents()
+            QtTest.QTest.keyClick(dialog, key, shift)
+            self.assertTrue(toggle.isChecked())
+            dialog.close()
+
+    def test_shift_c_toggles_once_per_press_even_with_auto_repeat(self):
+        with shown_window() as (window, _):
+            toggle = window.chk_constrain_crop_quick
+            before = toggle.isChecked()
+            changes = QtTest.QSignalSpy(toggle.toggled)
+            shift = QtCore.Qt.KeyboardModifier.ShiftModifier
+            key = QtCore.Qt.Key.Key_C
+            QtTest.QTest.keyPress(window.label, key, shift)
+            self.assertEqual(toggle.isChecked(), not before)
+            for _ in range(3):
+                repeat = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, shift, "C", True)
+                QtWidgets.QApplication.sendEvent(window.label, repeat)
+            QtTest.QTest.keyRelease(window.label, key, shift)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(window.constrain_crop_to_image, not before)
+            QtTest.QTest.keyClick(window.label, key, shift)
+            self.assertEqual(len(changes), 2)
+            self.assertEqual(toggle.isChecked(), before)
+            toggle.click()
+            self.assertEqual(len(changes), 3)
+            self.assertEqual(window.constrain_crop_to_image, not before)
+            self.assertEqual(window.settings.value("constrain_crop_to_image", type=bool), not before)
+
+    def test_toggle_tooltip_shortcuts_and_shift_c(self):
+        with shown_window() as (window, _):
+            constraint = window.chk_constrain_crop_quick
+            before = constraint.isChecked()
+            QtTest.QTest.keyClick(window.label, QtCore.Qt.Key.Key_C,
+                                  QtCore.Qt.KeyboardModifier.ShiftModifier)
+            self.assertNotEqual(constraint.isChecked(), before)
+            self.assertEqual(constraint.toolTip(),
+                             "自由矩形：画像内に収めます。\n"
+                             "固定矩形：サイズを維持して位置を調整します。\n"
+                             "画像より大きい軸では、画像全体を覆うように\n"
+                             "必要なはみ出しを許容します。\nShift + C")
+            self.assertEqual(window.chk_approximate_crop.toolTip(),
+                             "新しい自由矩形のドラッグを終えたときに、登録サイズへ近似します\nShift + D")
+
     @staticmethod
     def select(window, box):
         window._crop_state.edit_box(box)

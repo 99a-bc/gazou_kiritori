@@ -64,7 +64,8 @@ from vfs_archive_cache import ArchiveReaderCache, physical_archive_signature
 from vfs_memzip import MemZipRegistry
 
 APP_NAME = "画像切り取りツール"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
+FIXED_CROP_BORDER_COLOR = QtCore.Qt.GlobalColor.blue
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 
@@ -1882,52 +1883,6 @@ class SquareLabel(QtWidgets.QLabel):
         self._resize_lock = True
         QtCore.QTimer.singleShot(0, lambda: self._apply_fixed_height(h_target))
 
-class CropSidebarScrollArea(QtWidgets.QScrollArea):
-    """Keep the full-size preview and crop controls reachable on short screens."""
-
-    def __init__(self, content: QtWidgets.QWidget, preset_panel: CropPresetPanel):
-        super().__init__()
-        self._preset_panel = preset_panel
-        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        self.setWidgetResizable(True)
-        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._content_minimum_width = content.minimumSizeHint().width()
-        self.setMinimumWidth(self._content_minimum_width)
-        self._previous_maximum = 0
-        self.verticalScrollBar().rangeChanged.connect(self._fit_scrollbar)
-        self.verticalScrollBar().valueChanged.connect(self._keep_panel_in_view)
-        self.setWidget(content)
-        preset_panel.visibility_changed.connect(self._on_panel_visibility_changed)
-
-    def _on_panel_visibility_changed(self, visible: bool) -> None:
-        controls = self._preset_panel.parentWidget()
-        self.setMinimumHeight(controls.minimumSizeHint().height() if visible else 0)
-        bar = self.verticalScrollBar()
-        bar.setEnabled(not visible)
-        if visible:
-            bar.setValue(bar.maximum())
-
-    def _keep_panel_in_view(self, value: int) -> None:
-        bar = self.verticalScrollBar()
-        if self._preset_panel.isVisible() and value != bar.maximum():
-            bar.setValue(bar.maximum())
-
-    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
-        if self._preset_panel.isVisible():
-            event.accept()
-        else:
-            super().wheelEvent(event)
-
-    def _fit_scrollbar(self, _minimum: int, maximum: int) -> None:
-        bar = self.verticalScrollBar()
-        gutter = bar.sizeHint().width() if maximum else 0
-        self.setMinimumWidth(self._content_minimum_width + gutter)
-        was_at_bottom = bar.value() >= self._previous_maximum
-        self._previous_maximum = maximum
-        if was_at_bottom or self._preset_panel.isVisible():
-            bar.setValue(maximum)
-
-
 class SuccessLabel(QtWidgets.QLabel):
     def __init__(self, parent=None):
         super().__init__(
@@ -3568,12 +3523,11 @@ class CropLabel(QtWidgets.QLabel):
                     new_rect.setHeight(1)
 
                 if self._constrain_enabled():
+                    new_rect = self._clamp_aspect_resize_rect(
+                        QtCore.QPoint(ax, ay), x2, y2, clamp_handle, ratio,
+                    )
                     if self.fixed_crop_mode:
                         new_rect = self._fit_fixed_rect(new_rect)
-                    else:
-                        new_rect = self._clamp_aspect_resize_rect(
-                            QtCore.QPoint(ax, ay), x2, y2, clamp_handle, ratio,
-                        )
 
                 if self.fixed_crop_mode and self.fixed_crop_rect_img is not None:
                     self._crop_state.edit_box(image_box(new_rect), fixed=True)
@@ -3595,6 +3549,12 @@ class CropLabel(QtWidgets.QLabel):
         if getattr(self, "adjust_mode", False) and getattr(self, "_resize_handle", None):
             gx, gy = self.label_to_image_coords(pt.x(), pt.y())
             r0 = QtCore.QRect(self._resize_start_rect_img)
+
+            if self.fixed_crop_mode and self._constrain_enabled():
+                bounds = self._resize_bounds()
+                if bounds is not None:
+                    gx = min(max(gx, bounds.left()), bounds.right())
+                    gy = min(max(gy, bounds.top()), bounds.bottom())
 
             left, right = r0.left(), r0.right()
             top, bottom = r0.top(), r0.bottom()
@@ -4278,6 +4238,13 @@ class CropLabel(QtWidgets.QLabel):
             bottom = max(bottom, top + 1)
         return QtCore.QRect(QtCore.QPoint(int(left), int(top)), QtCore.QPoint(int(right), int(bottom)))
 
+    def _resize_bounds(self) -> QtCore.QRect | None:
+        bounds = self._crop_image_bounds()
+        # 固定枠の既存のはみ出しは許容し、ドラッグでそれ以上広げない。
+        if bounds is not None and self.fixed_crop_mode and self._resize_start_rect_img is not None:
+            return bounds.united(self._resize_start_rect_img)
+        return bounds
+
     def _clamp_aspect_resize_rect(
         self,
         anchor: QtCore.QPoint,
@@ -4286,8 +4253,10 @@ class CropLabel(QtWidgets.QLabel):
         handle: str,
         ratio: float,
     ) -> QtCore.QRect:
-        bounds = self._crop_image_bounds()
-        if bounds is None or ratio is None or ratio <= 0:
+        bounds = self._resize_bounds()
+        # 固定枠が範囲内なら従来の比率計算をそのまま使い、端への吸着は加えない。
+        if (bounds is None or ratio is None or ratio <= 0
+                or (self.fixed_crop_mode and bounds.contains(x2, y2))):
             return QtCore.QRect(
                 QtCore.QPoint(min(anchor.x(), x2), min(anchor.y(), y2)),
                 QtCore.QPoint(max(anchor.x(), x2), max(anchor.y(), y2)),
@@ -4541,7 +4510,7 @@ class CropLabel(QtWidgets.QLabel):
                     rect_y = min(y1, y2)
                     rect_w = abs(x2 - x1)
                     rect_h = abs(y2 - y1)
-                    pen = QtGui.QPen(QtCore.Qt.GlobalColor.blue, 2, QtCore.Qt.PenStyle.SolidLine)
+                    pen = QtGui.QPen(FIXED_CROP_BORDER_COLOR, 2, QtCore.Qt.PenStyle.SolidLine)
                     painter.setPen(pen)
                     painter.setBrush(QtGui.QColor(30, 120, 255, 60))
                     painter.drawRect(rect_x, rect_y, rect_w, rect_h)
@@ -5733,7 +5702,13 @@ class CropperApp(QtWidgets.QMainWindow):
 
         self.shortcut_constrain_crop = QShortcut(QKeySequence("Shift+C"), self)
         self.shortcut_constrain_crop.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        self.shortcut_constrain_crop.setAutoRepeat(False)
         self.shortcut_constrain_crop.activated.connect(self._toggle_constrain_crop_shortcut)
+
+        self.shortcut_approximation_mode = QShortcut(QKeySequence("Shift+D"), self)
+        self.shortcut_approximation_mode.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        self.shortcut_approximation_mode.setAutoRepeat(False)
+        self.shortcut_approximation_mode.activated.connect(self._toggle_approximation_mode_shortcut)
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1000, 700)
@@ -6276,12 +6251,14 @@ class CropperApp(QtWidgets.QMainWindow):
 
         # --- 画像外禁止 ---
         constrain_tip = (
-            "自由矩形は画像内に制限します。固定矩形は寸法を維持し、軸ごとに画像内に収まる位置か、"
-            "画像全体を覆う位置に制限します。"
+            "自由矩形：画像内に収めます。\n"
+            "固定矩形：サイズを維持して位置を調整します。\n"
+            "画像より大きい軸では、画像全体を覆うように\n"
+            "必要なはみ出しを許容します。"
         )
         self.chk_constrain_crop_quick = ToggleSwitch(width=40, height=18)
         self.chk_constrain_crop_quick.setChecked(bool(getattr(self, "constrain_crop_to_image", False)))
-        self.chk_constrain_crop_quick.setToolTip(constrain_tip)
+        self.chk_constrain_crop_quick.setToolTip(constrain_tip + "\nShift + C")
         self.chk_constrain_crop_quick.toggled.connect(self._on_constrain_crop_toggled)
 
         constrain_wrap = QtWidgets.QWidget()
@@ -6308,7 +6285,7 @@ class CropperApp(QtWidgets.QMainWindow):
         )
         self.chk_approximate_crop = ToggleSwitch(width=40, height=18)
         self.chk_approximate_crop.setAccessibleName("近似値モード")
-        self.chk_approximate_crop.setToolTip("新しい自由矩形のドラッグを終えたときに、登録サイズへ近似します")
+        self.chk_approximate_crop.setToolTip("新しい自由矩形のドラッグを終えたときに、登録サイズへ近似します\nShift + D")
         self.chk_approximate_crop.setChecked(self.auto_approximate_crop)
         self.chk_approximate_crop.toggled.connect(self._on_auto_approximation_toggled)
         constrain_lay.addWidget(self.approximation_mode_label, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
@@ -6482,9 +6459,9 @@ class CropperApp(QtWidgets.QMainWindow):
         self.btn_crop_presets.setFixedSize(self.btn_bg_remove.size())
         self.btn_crop_presets.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_crop_presets.setStyleSheet("""
-            QPushButton { background:#2b2b2b; color:#e0e0e0; border:2px solid #659aff;
-                          border-radius:10px; padding:0px; font-size:11pt; }
-            QPushButton:hover, QPushButton:focus { background:#35475f; border-color:#a2c4ff; }
+            QPushButton { background:#2b2b2b; color:#e0e0e0; border:2px solid #4169ff;
+                           border-radius:10px; padding:0px; font-size:11pt; }
+            QPushButton:hover { background:#35475f; }
             QPushButton:pressed { background:#232e40; }
         """)
         flip_row.addWidget(self.btn_crop_presets, 0, QtCore.Qt.AlignmentFlag.AlignBottom)
@@ -6543,8 +6520,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self.preview_area.setStyleSheet("border: 2px solid #4b94d9; border-radius: 14px; background: #222;")
         self.preview_label.setStyleSheet("background: transparent; border: none; border-radius: 0px;")
 
-        preview_column_body = QtWidgets.QWidget()
-        preview_column = QtWidgets.QVBoxLayout(preview_column_body)
+        preview_column = QtWidgets.QVBoxLayout()
         preview_column.setContentsMargins(0, 0, 0, 0)
         preview_column.setSpacing(8)
 
@@ -6566,8 +6542,7 @@ class CropperApp(QtWidgets.QMainWindow):
         self.crop_preset_panel.changed.connect(self._update_approximation_controls)
         self.btn_crop_presets.clicked.connect(lambda: self.crop_preset_panel.open_panel(self.image is not None))
 
-        self.crop_sidebar = CropSidebarScrollArea(preview_column_body, self.crop_preset_panel)
-        main_layout.addWidget(self.crop_sidebar)
+        main_layout.addLayout(preview_column, stretch=0)
 
         self._qimage_src_pil = None       # メイン表示用のPillow画像を保持
         self._qimage_main = None          # 変換後QImage（必要なら保持）
@@ -8479,7 +8454,7 @@ class CropperApp(QtWidgets.QMainWindow):
         except Exception:
             pass
 
-        # 1) 画像 + フォルダを再構築
+        # 1) open_folder と同じ順でフォルダ・アーカイブ・画像を並べる
         try:
             import re
             def natural_key(s: str):
@@ -8487,6 +8462,7 @@ class CropperApp(QtWidgets.QMainWindow):
                 return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", b)]
 
             dirs: list[str] = []
+            archives: list[str] = []
             files: list[str] = []
             for name in os.listdir(folder):
                 p = os.path.join(folder, name)
@@ -8496,19 +8472,22 @@ class CropperApp(QtWidgets.QMainWindow):
                         continue
                 except Exception:
                     pass
+                if is_archive_file(p):
+                    archives.append(make_zip_uri(p, ""))
+                    continue
                 ext = os.path.splitext(p)[1].lower()
                 if ext in self.IMAGE_EXTENSIONS:
                     files.append(os.path.normpath(p))
 
             dirs.sort(key=natural_key)
+            archives.sort(key=natural_key)
             files.sort(key=natural_key)
 
             # 画像ナビ用は従来どおり画像のみ
             self.image_list = files
             self.folder = folder
 
-            # サムネ用は「フォルダ + 画像」
-            browser_list = dirs + files
+            browser_list = dirs + archives + files
 
         except Exception:
             # 失敗時は最低限
@@ -8516,6 +8495,7 @@ class CropperApp(QtWidgets.QMainWindow):
             self.folder = folder
             browser_list = self.image_list[:]
             dirs = []
+            archives = []
 
         # 2) index（画像リスト内の位置）と、ビュー上の行(row)を分けて計算
         try:
@@ -8552,8 +8532,8 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 self.current_index = 0
 
-        # フォルダを先頭に並べるので、ビュー上の行は「フォルダ数 + 画像index」
-        view_row = (len(dirs) + self.current_index) if self.image_list else -1
+        # 画像の前にフォルダとアーカイブがある分だけ選択行をずらす
+        view_row = (len(dirs) + len(archives) + self.current_index) if self.image_list else -1
         log_debug(f"[open] heavy: index={self.current_index} / count={len(self.image_list)} (view_row={view_row})")
 
 
@@ -12158,6 +12138,17 @@ class CropperApp(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
+    def _toggle_approximation_mode_shortcut(self) -> None:
+        if self._crop_size_editing or self.crop_preset_panel.isVisible():
+            return
+        if QtWidgets.QApplication.activeModalWidget() is not None:
+            return
+        if isinstance(QtWidgets.QApplication.focusWidget(), (
+            QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox
+        )):
+            return
+        self.chk_approximate_crop.click()
+
     def _on_auto_approximation_toggled(self, checked: bool) -> None:
         self.auto_approximate_crop = checked
         self.settings.setValue(AUTO_APPROXIMATE_CROP_KEY, checked)
@@ -12183,6 +12174,7 @@ class CropperApp(QtWidgets.QMainWindow):
     def _update_approximation_controls(self) -> None:
         available = self._approximation_available()
         self.chk_approximate_crop.setEnabled(available)
+        self.shortcut_approximation_mode.setEnabled(available)
         self.approximation_mode_label.setEnabled(available)
         panel = getattr(self, "_action_panel", None)
         if panel is not None:

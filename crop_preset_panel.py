@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from crop_presets import CropPresets, PresetSize, validate_preset_size
+from crop_presets import DEFAULT_CROP_PRESETS, CropPresets, PresetSize, validate_preset_size
 
 
 class _PresetDelegate(QtWidgets.QStyledItemDelegate):
@@ -22,8 +22,7 @@ class _PresetDelegate(QtWidgets.QStyledItemDelegate):
         scale = min(icon_area.width(), icon_area.height()) / self.grid.largest_dimension
         icon = QtCore.QRectF(0, 0, max(1., width * scale), max(1., height * scale))
         icon.moveCenter(icon_area.center())
-        active = (option.state & (QtWidgets.QStyle.StateFlag.State_Selected | QtWidgets.QStyle.StateFlag.State_MouseOver)
-                  or index.row() == self.grid.drop_row)
+        active = option.state & (QtWidgets.QStyle.StateFlag.State_Selected | QtWidgets.QStyle.StateFlag.State_MouseOver)
         enabled = option.state & QtWidgets.QStyle.StateFlag.State_Enabled
 
         painter.save()
@@ -37,6 +36,10 @@ class _PresetDelegate(QtWidgets.QStyledItemDelegate):
         painter.setPen(QtGui.QColor('#f0f0f0' if enabled else '#999999'))
         caption = cell.adjusted(3, cell.height() - 22, -3, -2)
         painter.drawText(caption, QtCore.Qt.AlignmentFlag.AlignCenter, index.data())
+        if index.row() == self.grid.dragged_row:
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(0, 0, 0, 130))
+            painter.drawRoundedRect(cell, 6, 6)
         painter.restore()
 
 
@@ -52,9 +55,22 @@ class _PresetGrid(QtWidgets.QListWidget):
         self._drag_origin = QtCore.QPoint()
         self._drag_point = QtCore.QPoint()
         self._dragging = False
+        self._wheel_remainder = 0
         self._scroll_timer = QtCore.QTimer(self, interval=50)
         self._scroll_timer.timeout.connect(self._scroll_drag)
+        self._ghost = QtWidgets.QLabel(parent)
+        opacity = QtWidgets.QGraphicsOpacityEffect(self._ghost)
+        opacity.setOpacity(0.75)
+        self._ghost.setGraphicsEffect(opacity)
+        self._insertion_line = QtWidgets.QWidget(self.viewport())
+        self._insertion_line.setStyleSheet('background: #ffdc40;')
+        for decoration in (self._ghost, self._insertion_line):
+            decoration.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            decoration.hide()
+        self.verticalScrollBar().valueChanged.connect(self._update_drop_row)
         self.setViewMode(QtWidgets.QListView.ViewMode.IconMode)
+        # Reordering is handled by the edit-mode mouse handlers below.
+        self.setMovement(QtWidgets.QListView.Movement.Static)
         self.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)
         self.setUniformItemSizes(True)
         self.setMouseTracking(True)
@@ -69,7 +85,39 @@ class _PresetGrid(QtWidgets.QListWidget):
             # Reserve the scrollbar gutter even when a relayout has yet to show it.
             width = self.width() - self.verticalScrollBar().sizeHint().width() - 3
             self.setGridSize(QtCore.QSize(max(1, width // 3), 88))
+        elif event.type() == QtCore.QEvent.Type.Leave and not self._dragging:
+            self.viewport().unsetCursor()
+        elif event.type() == QtCore.QEvent.Type.UngrabMouse and self._drag_row >= 0:
+            self._end_drag()
         return super().viewportEvent(event)
+
+    @property
+    def dragged_row(self) -> int:
+        return self._drag_row if self._dragging else -1
+
+    def set_editing(self, editing: bool) -> None:
+        self.editing = editing
+        self._end_drag()
+        self._update_cursor(self.viewport().mapFromGlobal(QtGui.QCursor.pos()))
+
+    def _update_cursor(self, point: QtCore.QPoint) -> None:
+        if self._dragging:
+            self.viewport().setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+        elif self.editing and self.viewport().rect().contains(point) and self.indexAt(point).isValid():
+            self.viewport().setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+        else:
+            self.viewport().unsetCursor()
+
+    def wheelEvent(self, event):
+        delta = event.pixelDelta().y()
+        if not delta:
+            # angleDelta is in eighths of a degree (120 units per notch).
+            units = self._wheel_remainder + event.angleDelta().y() * 50
+            delta = int(units / 120)
+            self._wheel_remainder = units - delta * 120
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.value() - delta)
+        event.accept()
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
@@ -79,12 +127,15 @@ class _PresetGrid(QtWidgets.QListWidget):
 
     def mouseMoveEvent(self, event):
         point = event.position().toPoint()
-        if self._drag_row >= 0 and (point - self._drag_origin).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
-            self._dragging = True
+        if (not self._dragging and self._drag_row >= 0
+                and (point - self._drag_origin).manhattanLength() >= QtWidgets.QApplication.startDragDistance()):
+            self._start_drag_visual()
+        self._update_cursor(point)
         if not self._dragging:
             super().mouseMoveEvent(event)
             return
         self._drag_point = point
+        self._ghost.move(self.viewport().mapTo(self._ghost.parentWidget(), point - self._ghost_offset))
         self._update_drop_row()
         if not self._scroll_timer.isActive():
             self._scroll_timer.start()
@@ -94,8 +145,12 @@ class _PresetGrid(QtWidgets.QListWidget):
             super().mouseReleaseEvent(event)
             return
         source = self._drag_row
-        destination = self._row_at(event.position().toPoint()) if self._dragging else -1
+        if self._dragging:
+            self._drag_point = event.position().toPoint()
+            self._update_drop_row()
+        destination = self.drop_row
         self._end_drag()
+        self._update_cursor(event.position().toPoint())
         super().mouseReleaseEvent(event)
         if destination >= 0 and source != destination:
             self.reordered.emit(source, destination)
@@ -104,6 +159,28 @@ class _PresetGrid(QtWidgets.QListWidget):
         self._end_drag()
         super().hideEvent(event)
 
+    def _start_drag_visual(self) -> None:
+        item = self.item(self._drag_row)
+        rect = self.visualItemRect(item)
+        ratio = self.devicePixelRatioF()
+        pixmap = QtGui.QPixmap(rect.size() * ratio)
+        pixmap.setDevicePixelRatio(ratio)
+        pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+        option = QtWidgets.QStyleOptionViewItem()
+        option.rect = QtCore.QRect(QtCore.QPoint(), rect.size())
+        option.state = QtWidgets.QStyle.StateFlag.State_Enabled | QtWidgets.QStyle.StateFlag.State_Selected
+        painter = QtGui.QPainter(pixmap)
+        painter.setFont(self.font())
+        self.itemDelegate().paint(painter, option, self.indexFromItem(item))
+        painter.end()
+        self._ghost_offset = self._drag_origin - rect.topLeft()
+        self._ghost.setPixmap(pixmap)
+        self._ghost.resize(rect.size())
+        self._ghost.show()
+        self._ghost.raise_()
+        self._dragging = True
+        self.viewport().update()
+
     def _row_at(self, point: QtCore.QPoint) -> int:
         if not self.viewport().rect().contains(point):
             return -1
@@ -111,8 +188,24 @@ class _PresetGrid(QtWidgets.QListWidget):
         return index.row() if index.isValid() else self.count() - 1
 
     def _update_drop_row(self) -> None:
+        if not self._dragging:
+            return
         self.drop_row = self._row_at(self._drag_point)
-        self.viewport().update()
+        if self.drop_row < 0 or self.drop_row == self._drag_row:
+            self._insertion_line.hide()
+            return
+        target = self.visualItemRect(self.item(self.drop_row))
+        viewport = self.viewport().rect()
+        if target.top() > viewport.bottom():
+            # The existing empty-space drop goes to the last item, below the viewport.
+            line = QtCore.QRect(3, viewport.bottom() - 2, viewport.width() - 6, 3)
+        else:
+            # move() inserts at the destination index after removing the source.
+            edge = target.right() if self._drag_row < self.drop_row else target.left()
+            x = min(max(edge - 1, 0), viewport.width() - 3)
+            line = QtCore.QRect(x, target.top() + 3, 3, target.height() - 6)
+        self._insertion_line.setGeometry(line)
+        self._insertion_line.show()
 
     def _scroll_drag(self) -> None:
         if not 0 <= self._drag_point.x() < self.viewport().width():
@@ -129,13 +222,15 @@ class _PresetGrid(QtWidgets.QListWidget):
         self._scroll_timer.stop()
         self._drag_row = self.drop_row = -1
         self._dragging = False
+        self._ghost.hide()
+        self._insertion_line.hide()
+        self.viewport().unsetCursor()
         self.viewport().update()
 
 
 class CropPresetPanel(QtWidgets.QFrame):
     applied = QtCore.pyqtSignal()
     changed = QtCore.pyqtSignal()
-    visibility_changed = QtCore.pyqtSignal(bool)
 
     def __init__(self, host: QtWidgets.QWidget, presets: CropPresets,
                  apply_size: Callable[[PresetSize], bool]):
@@ -217,7 +312,7 @@ class CropPresetPanel(QtWidgets.QFrame):
         self.setGeometry(self.parentWidget().rect())
         self.show()
         self.raise_()
-        self.close_button.setFocus()
+        self.setFocus()
 
     def close_panel(self) -> None:
         self.hide()
@@ -225,23 +320,13 @@ class CropPresetPanel(QtWidgets.QFrame):
         if focus is not None and focus.isVisible():
             focus.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
 
-    def showEvent(self, event: QtGui.QShowEvent) -> None:
-        super().showEvent(event)
-        self.visibility_changed.emit(True)
-
-    def hideEvent(self, event: QtGui.QHideEvent) -> None:
-        super().hideEvent(event)
-        self.visibility_changed.emit(False)
-
-    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
-        # The list scrolls first. Keep unused wheel input inside the overlay.
-        event.accept()
-
     def eventFilter(self, target, event):
         kind = event.type()
         types = QtCore.QEvent.Type
         if target is self.parentWidget() and kind == types.Resize:
             self.setGeometry(self.parentWidget().rect())
+        if target is self.window() and kind == types.WindowDeactivate:
+            self.grid._end_drag()
         if kind not in (types.MouseButtonPress, types.MouseButtonDblClick, types.MouseButtonRelease,
                         types.ContextMenu, types.ShortcutOverride, types.KeyPress):
             return False
@@ -307,7 +392,7 @@ class CropPresetPanel(QtWidgets.QFrame):
         self._update_management_buttons(selected)
 
     def _set_editing(self, editing: bool) -> None:
-        self.grid.editing = editing
+        self.grid.set_editing(editing)
         self.mode_button.setText('編集を終了' if editing else '編集')
         self.edit_button.setVisible(editing)
         self.delete_button.setVisible(editing)
@@ -347,7 +432,7 @@ class CropPresetPanel(QtWidgets.QFrame):
             self.changed.emit()
 
     def _reset(self) -> None:
-        if self._confirm('固定サイズ一覧を初期の6件に戻しますか？'):
+        if self._confirm(f'固定サイズ一覧を初期の{len(DEFAULT_CROP_PRESETS)}件に戻しますか？'):
             self.presets.reset()
             self._refresh()
             self.changed.emit()
